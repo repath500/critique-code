@@ -1,0 +1,28 @@
+{
+  "name": "@critique/protocol",
+  "version": "0.1.0",
+  "description": "Versioned command, result, repair, and proof schemas for agent-facing Critique",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "pnpm run build && node --experimental-strip-types --test test/**/*.test.ts",
+    "prepublishOnly": "pnpm run build"
+  },
+  "dependencies": {
+    "zod": "^3.24.1"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

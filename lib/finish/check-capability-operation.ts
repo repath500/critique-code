@@ -1,0 +1,26 @@
+import type { CheckCapabilityId, CheckOperation } from '@critique/protocol'
+
+export const operationByCapability: Record<CheckCapabilityId, CheckOperation> = {
+  'search.literal': 'query',
+  'search.structural': 'query',
+  'scan.secrets': 'scan',
+  'scan.dependencies': 'scan',
+  'scan.static': 'scan',
+  'scan.dataflow': 'scan',
+  'typecheck.native': 'run',
+  'lint.native': 'run',
+  'lint.shell': 'run',
+  'test.focused': 'reproduce',
+  'test.project': 'run',
+  'reference.trace': 'query',
+  'architecture.dependencies': 'scan',
+  'contract.openapi': 'compare',
+  'contract.protobuf': 'compare',
+  'contract.graphql': 'compare',
+  'browser.test': 'run',
+  'browser.probe': 'reproduce',
+  'coverage.changed': 'measure',
+  'mutation.changed': 'measure',
+  'performance.benchmark': 'measure',
+  'docs.check': 'run',
+}

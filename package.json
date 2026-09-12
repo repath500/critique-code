@@ -1,0 +1,26 @@
+{
+  "name": "critique-code-source",
+  "private": true,
+  "version": "0.1.14",
+  "description": "Open-source home of the CritiqueCode author agent and verification harness.",
+  "license": "MIT",
+  "packageManager": "pnpm@10.10.0",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "pnpm --filter @critique/protocol build && pnpm --filter @critiquedotsh/harness build",
+    "test": "pnpm --filter @critiquedotsh/harness test:package"
+  },
+  "dependencies": {
+    "@openrouter/ai-sdk-provider": "^2.3.3",
+    "ai": "^6.0.134",
+    "dotenv": "^17.3.1",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "esbuild": "^0.25.12",
+    "typescript": "^5.9.3"
+  }
+}
