@@ -12,10 +12,9 @@ const ROUTE_SUFFIX_PATTERN = /:(?:floor|nitro)$/i
 export const OPENROUTER_PRICE_FLOOR_MODEL_IDS = new Set([
   'deepseek/deepseek-v4-flash-0731',
   'deepseek/deepseek-v4-flash-vision-exp',
-  'deepseek/deepseek-v4.1-flash',
   'deepseek/deepseek-v4-pro-0813',
-  'xiaomi/mimo-v2.5-pro',
-  'minimax/minimax-m3',
+  'xiaomi/mimo-v2.6-pro',
+  'minimax/minimax-m4',
 ])
 
 export function stripOpenRouterRouteSuffix(modelId: string | null | undefined): string | null {

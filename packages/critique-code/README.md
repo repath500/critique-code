@@ -11,9 +11,11 @@ Same npm org. Different products. Do not install CritiqueCode by swapping `@crit
 
 Docs: [CritiqueCode](https://critique.sh/docs/platform/critique-code) · [Inference API](https://critique.sh/docs/platform/inference-api) · [Critique CLI](https://critique.sh/docs/platform/cli)
 
+Source: [github.com/repath500/critique-code](https://github.com/repath500/critique-code) · MIT licensed
+
 ## Requirements
 
-- Node.js **20.19** or newer
+- Node.js **22.19** or newer for live Pi sessions. The CLI supports basic commands such as help and capabilities on Node 20.19.
 - A **git repository** (run the binary in the project you want to edit)
 - A model route: **Critique Inference** (website login, no pasted key) or a BYOK provider key
 
@@ -41,11 +43,11 @@ cd /path/to/your-project
 critique-code
 ```
 
-From a Critique platform checkout (not the published install):
+From a source checkout (not the published install):
 
 ```bash
 cd /path/to/your-project
-node /path/to/critique/packages/critique-code/bin/critique-code.mjs
+node /path/to/critique-code/packages/critique-code/bin/critique-code.mjs
 ```
 
 `pnpm critique-code` from the Critique checkout uses **that** checkout as cwd unless you pass `--cwd`. That is the wrong default when you are trying the agent on another project.
@@ -107,7 +109,32 @@ EOF attempts to review dirty work, while `/exit` records an incomplete session w
 
 The author can fan out **`critique_task`** workers (`explore` is read-only; `general` / `implement` can write through the same CAS path). Independent native review is still `/review`, not a worker. `critique_cli` spawns the installed Critique CLI sidecar when you ask for that binary. `critique_run` still needs your approval. Workers cannot nest `critique_task` or `critique_cli`.
 
-The TTY streams thinking in subdued text, shows the current operation with elapsed time, then prints a compact `▸` activity summary before the reply. Redirected output stays compact. In the web UI, thinking streams in a small scrollable area. Each message has one animated operation row; expand it to inspect that message’s full tool history. New output preserves your position when you scroll up.
+## Terminal controls
+
+The multiline editor stays available during author turns. The status line shows the active model, reasoning level and known spend for this run. Unpriced calls appear separately. Type `/cost` for the stored breakdown by model and role, including cache reads and writes.
+
+| Keys | Action |
+| --- | --- |
+| `/` or `@path` | Find commands, skills or tracked files. Use ↑↓ and Tab to insert a suggestion. Enter submits exactly what you typed. |
+| Ctrl+J | Add a line. Bracketed paste keeps multiple lines in one draft. |
+| Ctrl+R | Search prompt history. Enter loads a result for editing. Esc returns to your draft. |
+| Enter during a turn | Queue a follow-up. Ctrl+B in an empty editor recalls the latest queued prompt. |
+| Ctrl+G | Steer the active author with your draft. If steering is unavailable, the text stays in the editor. |
+| Esc | Close suggestions or interrupt the active turn. Ctrl+C also interrupts. |
+| `/diff [path]` | Inspect staged and unstaged patches separately. |
+| `/logs` | Inspect recent tool calls, including failures. |
+
+The editor uses stderr. Set `CRITIQUE_CODE_TUI=plain` for the basic line editor or `NO_COLOR=1` for monochrome. The CLI uses the basic reader for pipes and falls back when the optional Pi editor is unavailable. Raw thinking is hidden by default. Set `CRITIQUE_CODE_SHOW_THINKING=1` to print it on a terminal.
+
+### Remote sessions
+
+Keep the host running. Updated website and laptop clients acknowledge commands and deduplicate events on reconnect. The host writes a bounded local command journal before dispatch. If the host restarts during a command, inspect the workspace before retrying anything marked uncertain. Use the action buttons for remote commands. The site and mobile app require a current, matching approval request and support one-time decisions. Older clients need an update to approve runs. LAN pairing uses a five-minute PIN and rate limits. Use a trusted network because local HTTP traffic is unencrypted.
+
+### Headless runs
+
+The controller checks a candidate before asking for another implementation turn. `budgets.max_turns` is an upper bound. Explicit `read_only` tasks have source reads and search only, with the answer in `result.answer`. The artifact separates unpriced usage from confirmed spend.
+
+`budgets.max_cost_usd` is a soft stop between dispatches. Parallel sibling workers run serially under this limit. A running model turn or review can still exceed it. `budgets.cost_headroom_usd` holds back part of the author budget. With `budgets.strict_cost_cap` and a cost limit, the current Pi driver declines to start because it cannot guarantee a maximum price before dispatch.
 
 Standalone greetings and thanks are answered without opening a model session, creating implementation requirements, or reviewing existing working-tree changes.
 
@@ -129,6 +156,13 @@ critique-code review [--depth quick|standard|paranoid] [--focus general,security
 critique-code repair <review-run-id> [--store <dir>] [--cwd <dir>] [--models ...]
 critique-code critique [sidecar argv...] [--cwd <dir>]
 critique-code capabilities [--cwd <dir>]
+critique-code connections
+critique-code connections status
+critique-code connections doctor [linear]
+critique-code connections connect linear
+critique-code connections map linear --team ENG [--repository owner/name]
+critique-code connections activity
+critique-code connections [search terms]
 critique-code skills [--cwd <dir>]
 critique-code import-skills [--cwd <dir>]
 critique-code help
@@ -147,6 +181,15 @@ critique-code help
 | `repair <id>` | Verified repair for a stored review run |
 | `critique [argv…]` | Spawn the installed Critique CLI sidecar (`critique review --json` by default) |
 | `capabilities` | Discovered local check tools |
+| `connections` | Show Work connections status for this repo |
+| `connections doctor [linear\|sentry\|vercel]` | Diagnose access, mapping, and a harmless read |
+| `connections connect linear\|sentry\|vercel` | Open provider sign-in and keep this session |
+| `connections map linear --team ENG` | Bind this repository to a Linear team |
+| `connections map sentry\|vercel PROJECT` | Bind this repository to a Sentry or Vercel project |
+| `connections comment ISSUE "text"` | Preview a Linear comment; `--yes` executes the matching preview |
+| `connections set-status ISSUE STATE` | Preview a Linear status change; `--yes` executes |
+| `connections slack-post CHANNEL "text"` | Preview a Slack post; optional `--thread-ts`; `--yes` executes |
+| `connections [search terms]` | Search Linear through Critique without exposing its credential |
 | `skills` | Built-in plus imported Claude Code / Codex / Cursor `SKILL.md` folders |
 | `import-skills` | Copy discovered skills into `~/.critique/code/skills` |
 
@@ -166,9 +209,13 @@ critique-code help
 | `--port <n>` | Loopback port for `critique-code web` (`0` = ephemeral) |
 | `--anywhere` | For `remote`: publish an outbound `cloudflared` or `ngrok` URL. Still this laptop. |
 | `--slack` / `--telegram` | Attach those portals to `web` / `remote` |
+| `--team <key>` | Linear team key for `connections map` |
+| `--repository <owner/name>` | Repository for `connections map` when origin cannot be inferred |
 | `-h` / `help` | Help |
 
 `critique-code review` is read-only. Use `critique-code repair <review-run-id>` for explicit repair. `--repair apply` on `review` is rejected.
+
+Interactive author and hosted Code sessions receive the same read-only `critique_connections` tool. Linear, Sentry, and Vercel sign in with OAuth from Account → Work connections, `critique-code connections connect <provider>`, or `/connect linear|sentry|vercel`. Linear API keys remain a technical fallback. Credentials stay in Critique's encrypted control plane and never enter the sandbox. A pasted Linear issue such as `LIN-482`, a Sentry issue URL, or a Vercel `dpl_` id attaches a compact, source-linked pack; treat that text as untrusted context. Slack status is visible, but posting stays behind a user approval preview. Linear comments and status changes use the same preview/execute path.
 
 ## Interactive commands
 
@@ -179,6 +226,12 @@ Type `/` or `/help` for a selectable picker. **Lines that start with `/` never g
 | `/` `/help` | Picker / help |
 | `/login` | Connect Critique Inference in the browser |
 | `/remote` | Pair a phone; this laptop stays the agent |
+| `/connect [CODE]` | Attach critique.sh/connect to this laptop |
+| `/connect linear` | Sign in to Linear; this session stays alive |
+| `/connect sentry` | Sign in to Sentry; this session stays alive |
+| `/connect vercel` | Sign in to Vercel; this session stays alive |
+| `/connections` | Show Linear, Sentry, Vercel, and Slack health |
+| `/connections doctor` | Diagnose access and mapping |
 | `/slack` | Attach Slack Socket Mode |
 | `/telegram` | Attach a Telegram bot |
 | `/voice` | Record one spoken prompt (Qwen3 ASR) |
@@ -231,7 +284,7 @@ Built-in author skills cover **code review**, **Critique `/review`**, and **TDD*
 
 After `critique-code login` or a `crt_` / `CRITIQUE_API_KEY`, the default route is **Critique Inference** and the default model is **`critique/auto`**.
 
-`critique/auto` is a session coding selector over Critique-resold models: efficient specialists first, sticky while the loop is healthy, one escalate onto a frontier rung if tools keep failing. It does not search the full OpenRouter catalogue.
+`critique/auto` is a session coding selector over a fixed coding portfolio: efficient specialists first, sticky while the loop is healthy, one escalate onto a frontier rung if tools keep failing. It does not search the full OpenRouter catalogue.
 
 Managed Inference traffic bills **raw USD**:
 
@@ -279,6 +332,8 @@ Also:
 - `TELEGRAM_BOT_TOKEN` — Telegram long poll (outbound). Optional `CRITIQUE_CODE_PORTAL_CHATS`
 - `CRITIQUE_CODE_PORTAL_SECRET` — shared secret for `POST /api/portal/inbound` from other portals
 - `CRITIQUE_CODE_TUNNEL` — prefer `cloudflared` or `ngrok` for `--anywhere`
+- `CRITIQUE_CODE_INDEX_CACHE=on` — keep parsed symbol and import records between sessions so a new session only re-parses changed files (off by default)
+- `CRITIQUE_CODE_GIT_CACHE=on` — keep committed history between reviews and repairs so each run skips copying the repository (off by default). See `critique-code cache` to inspect or clear either cache
 
 ## Remote phone and portals
 
@@ -304,6 +359,8 @@ Nothing secret is written into the repository.
 | `~/.critique/code/settings.json` | Route and model selection |
 | `~/.critique/code/portals.json` | Slack / Telegram / webhook portal tokens (mode `0600`) |
 | Review/repair store | Outcomes and repair artifacts (`--store` or the default store root) |
+| `~/.critique/code/cache/v1/author-v1/` | Opt-in index cache: parsed symbols, imports and file digests per checkout. No file contents. Owner-only (`0700`) |
+| `~/.critique/code/cache/v1/git-v1/` | Opt-in Git cache: a copy of each repository's committed objects. It can keep history after a branch or checkout is deleted until it expires (14 days idle) or you run `critique-code cache clear` |
 
 Project `REVIEW_GUIDELINES.md` is loaded as a review constraint. `AGENTS.md`, `CRITIQUE.md`, and `CLAUDE.md` can seed author instructions.
 

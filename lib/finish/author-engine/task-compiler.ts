@@ -2,11 +2,15 @@ import { createHash } from 'node:crypto'
 
 import type { AuthorExpectedEffect, AuthorRequirement, CheckCapabilityId, CheckProofSemantics } from '@critique/protocol'
 
+export const PRESERVATION_CLAUSE_PATTERN = /\b(preserve|preserves|preserving|compatible|compatibility|regress(?:ion)?|must not break|without breaking|keep(?:s)? working|backward[- ]compat\w*)\b/i
+
 export type CompileAuthorTaskInput = {
   intent: string
   acceptance_criteria?: readonly string[]
   constraints?: readonly string[]
   expected_effect?: AuthorExpectedEffect
+  /** `exhaustive` (default) treats supplied criteria as the blocking contract while still surfacing explicit preservation invariants from intent; `examples` unions criteria with intent clauses. */
+  acceptance_mode?: 'exhaustive' | 'examples'
 }
 
 export type CompiledAuthorTask = {
@@ -24,6 +28,12 @@ export type CompiledAuthorTask = {
   }>
   invariants: string[]
   invariant_records: Array<{ id: `inv_${string}`; description: string; provenance: { source: 'intent' | 'acceptance_criterion'; source_index: number; quoted_text: string } }>
+  preservation_reconciliation: Array<{
+    invariant_id: `inv_${string}`
+    description: string
+    disposition: 'from_intent_alongside_partial_criteria' | 'from_criterion' | 'from_constraint'
+    quoted_text: string
+  }>
   derived_hypotheses: string[]
   derived_hypothesis_records: Array<{ id: `dh_${string}`; description: string; reason: string; status: 'unconfirmed' }>
   surfaces: string[]
@@ -60,9 +70,17 @@ const GENERIC_SYMBOL_TERMS = new Set([
   'with', 'without', 'across', 'layer', 'layers', 'api', 'async', 'error', 'errors', 'must',
 ])
 
+function looksLikeCodeIdentifier(token: string): boolean {
+  return token.includes('_')
+    || token.includes('.')
+    || /[a-z][A-Z]/.test(token)
+    || /^[A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*[A-Z]/.test(token)
+}
+
 function extractSymbols(description: string): string[] {
   const quoted = [...description.matchAll(/`([^`]+)`/g)].map((match) => match[1]!.trim()).filter(Boolean)
-  const identifiers = description.match(/\b[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\b/g) ?? []
+  const identifiers = (description.match(/\b[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\b/g) ?? [])
+    .filter((symbol) => looksLikeCodeIdentifier(symbol))
   return [...new Set([...quoted, ...identifiers])].filter((symbol) => {
     const normalized = symbol.toLowerCase()
     return symbol.length >= 2
@@ -70,6 +88,10 @@ function extractSymbols(description: string): string[] {
       && !/^\d+$/.test(symbol)
       && !/^(?:true|false|null|undefined)$/.test(normalized)
   })
+}
+
+function normalizeClauseKey(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
 }
 
 /**
@@ -95,15 +117,67 @@ export function compileAuthorTask(input: CompileAuthorTaskInput): CompiledAuthor
   const intentClauses = uniqueClauses(splitExplicitIntent(input.intent).map((text): ExplicitClause => ({
     text: text.trim(), source: 'intent', source_index: 0,
   })).filter((item) => item.text.length > 0))
-  const clauses = acceptance.length > 0 ? acceptance : intentClauses
+  const clauses = acceptance.length > 0
+    ? (input.acceptance_mode === 'examples' ? uniqueClauses([...acceptance, ...intentClauses]) : acceptance)
+    : intentClauses
   const source = clauses.length > 0
     ? clauses
     : (input.intent.trim() ? [{ text: input.intent.trim(), source: 'intent' as const, source_index: 0 }] : [])
   const sourceText = source.map((item) => item.text)
-  const invariants = [...new Set([
-    ...sourceText.filter((item) => /\b(preserve|compatible|regress(?:ion)?|must not break|without breaking)\b/i.test(item)),
-    ...(input.constraints ?? []).map((item) => item.trim()).filter(Boolean),
-  ])]
+  const sourceNormalizedKeys = new Set(source.map((item) => normalizeClauseKey(item.text)))
+  // Probe A2: when partial acceptance criteria are supplied, keep explicit
+  // preservation clauses from the intent visible as invariants + reconciliation
+  // records without silently inventing extra blocking requirements.
+  const intentPreserved = acceptance.length > 0 && input.acceptance_mode !== 'examples'
+    ? intentClauses.filter((clause) => {
+        if (!PRESERVATION_CLAUSE_PATTERN.test(clause.text)) return false
+        const key = normalizeClauseKey(clause.text)
+        if (!key || sourceNormalizedKeys.has(key)) return false
+        return !source.some((existing) => normalizeClauseKey(existing.text).includes(key))
+      })
+    : []
+  const invariantEntries: Array<{
+    description: string
+    source: 'intent' | 'acceptance_criterion'
+    source_index: number
+    disposition: 'from_intent_alongside_partial_criteria' | 'from_criterion' | 'from_constraint'
+  }> = []
+  const seenInvariants = new Set<string>()
+  const addInvariant = (entry: typeof invariantEntries[number]) => {
+    const key = normalizeClauseKey(entry.description)
+    if (!key || seenInvariants.has(key)) return
+    seenInvariants.add(key)
+    invariantEntries.push(entry)
+  }
+  for (const clause of source) {
+    if (PRESERVATION_CLAUSE_PATTERN.test(clause.text)) {
+      addInvariant({
+        description: clause.text,
+        source: clause.source,
+        source_index: clause.source_index,
+        disposition: clause.source === 'acceptance_criterion' ? 'from_criterion' : 'from_constraint',
+      })
+    }
+  }
+  for (const clause of intentPreserved) {
+    addInvariant({
+      description: clause.text,
+      source: 'intent',
+      source_index: clause.source_index,
+      disposition: 'from_intent_alongside_partial_criteria',
+    })
+  }
+  for (const [constraintIndex, raw] of (input.constraints ?? []).entries()) {
+    const description = raw.trim()
+    if (!description) continue
+    addInvariant({
+      description,
+      source: 'intent',
+      source_index: constraintIndex,
+      disposition: 'from_constraint',
+    })
+  }
+  const invariants = invariantEntries.map((entry) => entry.description)
   const surfaces = [...new Set(sourceText.flatMap(surfacesFromClause))]
   const derivedHypotheses = [...new Set(sourceText.flatMap((item) => surfacesFromExplicitClause(item)
     .map((surface) => `Inspect ${surface} and its direct consumers before implementation.`)))]
@@ -147,18 +221,21 @@ export function compileAuthorTask(input: CompileAuthorTaskInput): CompiledAuthor
     symbols: [...requirement.symbols],
     proof_policy: structuredClone(requirement.proof_policy),
   }))
-  const invariantRecords = invariants.map((description, index) => {
-    const explicit = source.find((item) => item.text === description)
-    const constraintIndex = (input.constraints ?? []).findIndex((item) => item.trim() === description)
-    return {
-    id: `inv_${createHash('sha256').update(`${description.toLowerCase().replace(/\s+/g, ' ').trim()}\0${index}`).digest('hex').slice(0, 24)}` as `inv_${string}`,
-    description,
+  const invariantRecords = invariantEntries.map((entry, index) => ({
+    id: `inv_${createHash('sha256').update(`${entry.description.toLowerCase().replace(/\s+/g, ' ').trim()}\0${index}`).digest('hex').slice(0, 24)}` as `inv_${string}`,
+    description: entry.description,
     provenance: {
-      source: explicit?.source ?? 'intent' as const,
-      source_index: explicit?.source_index ?? Math.max(0, constraintIndex),
-      quoted_text: description,
+      source: entry.source,
+      source_index: entry.source_index,
+      quoted_text: entry.description,
     },
-  }})
+  }))
+  const preservationReconciliation = invariantEntries.map((entry, index) => ({
+    invariant_id: invariantRecords[index]!.id,
+    description: entry.description,
+    disposition: entry.disposition,
+    quoted_text: entry.description,
+  }))
   const hypothesisRecords = derivedHypotheses.map((description) => ({
     id: `dh_${createHash('sha256').update(description).digest('hex').slice(0, 24)}` as `dh_${string}`,
     description,
@@ -170,6 +247,7 @@ export function compileAuthorTask(input: CompileAuthorTaskInput): CompiledAuthor
     explicit_requirement_records: explicitRequirementRecords,
     invariants,
     invariant_records: invariantRecords,
+    preservation_reconciliation: preservationReconciliation,
     derived_hypotheses: derivedHypotheses,
     derived_hypothesis_records: hypothesisRecords,
     surfaces,

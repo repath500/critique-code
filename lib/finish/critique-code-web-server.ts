@@ -1,11 +1,12 @@
 import { deriveSessionTaskView } from './critique-code-session-view.ts'
 import { buildWorkingTreeCapsule } from '../change-capsule/index.ts'
-import { approvalSettings, resolveApprovalPolicy, updateApprovalPolicy } from './critique-code-approval-policy.ts'
-import { randomBytes } from 'node:crypto'
+import { approvalSettings, extractCommandPrefix, matchesApprovalPrefix, resolveApprovalPolicy, updateApprovalPolicy } from './critique-code-approval-policy.ts'
+import { createHash, randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
+import { openBrowser } from './platform-primitives.ts'
 
 import { findRepositoryRoot } from '../change-capsule/index.ts'
 import type { SpecialistModelIdentity } from '@critique/protocol'
@@ -66,8 +67,10 @@ import { critiqueCodePairPage, critiqueCodeWebPage, humanizeCritiqueCodeWebError
 import {
   assertWebBindHost,
   bindHostForAccess,
+  createPairingRateLimiter,
   createPairingSecret,
   formatRemoteBanner,
+  isPairingExpired,
   listLanAddresses,
   originAllowed,
   pairingUrls,
@@ -163,6 +166,7 @@ export type AuthorUiEvent = {
     | 'compare'
     | 'watch'
     | 'interrupt'
+    | 'diff'
   text?: string
   name?: string
   detail?: string
@@ -175,12 +179,17 @@ export type AuthorUiEvent = {
   title?: string
   purpose?: string
   preview?: string
+  args_digest?: string
+  expires_at?: string
   decision?: AuthorExecDecision
   conclusion?: string
   trust?: string
   busy?: boolean
   reason?: string
   watch?: boolean
+  path?: string
+  diff?: string
+  truncated?: boolean
   sessions?: Array<{ id: string; title: string; created_at: string }>
   events?: AuthorUiEvent[]
   exec_approval?: 'prompt' | 'always'
@@ -189,6 +198,9 @@ export type AuthorUiEvent = {
   input_tokens?: number
   output_tokens?: number
   reasoning_tokens?: number
+  cache_read_tokens?: number
+  cache_write_tokens?: number
+  duration_ms?: number
   cost_usd?: number
   files?: Array<{ path: string; added: number; deleted: number; untracked?: boolean; kind?: string }>
   added?: number
@@ -199,8 +211,20 @@ export type AuthorUiEvent = {
   review_model?: string
 }
 
+/** Bidirectional bridge: server -> author via push/interrupt/steer. */
 export type CritiqueCodeWebAttach = {
   push(line: string): boolean
+  interrupt?: () => Promise<void>
+  steer?: (text: string) => Promise<boolean>
+}
+
+/** Author -> server fan-out for an attached (already running) author. */
+export type CritiqueCodeWebBridge = {
+  emitKernelEvent(event: PiKernelEvent): void
+  emitController(event: Parameters<NonNullable<Parameters<typeof runLocalCritiqueCodeAuthor>[0]['on_controller']>>[0]): void
+  emitNote(message: string): void
+  setTurnState(busy: boolean): void
+  requestExecApproval(request: AuthorExecRequest): Promise<AuthorExecDecision>
 }
 
 export type CritiqueCodeWebServer = {
@@ -212,6 +236,7 @@ export type CritiqueCodeWebServer = {
   tunnel_url?: string
   portals?: readonly CritiqueCodePortalKind[]
   site?: { agentId: string; origin: string; url: string }
+  bridge: CritiqueCodeWebBridge
   close(): Promise<void>
 }
 
@@ -226,6 +251,8 @@ export type CritiqueCodeWebServerInput = {
   portals?: readonly CritiqueCodePortalKind[]
   site?: boolean | { offerCode?: string; fetch?: typeof fetch }
   attach?: CritiqueCodeWebAttach
+  /** Mid-turn steering hook (e.g. Pi's steer()). Falls back to queueing a line. */
+  steer?: (text: string) => Promise<boolean> | boolean
   tunnel?: typeof startOutboundTunnel
   stdout: { write(chunk: string): void }
   stderr: { write(chunk: string): void }
@@ -244,7 +271,25 @@ type PendingExec = {
   id: string
   purpose: string
   preview: string
+  args_digest: string
+  chat_id: string
+  expires_at: string
   resolve: (decision: AuthorExecDecision) => void
+}
+
+const EXEC_APPROVAL_TTL_MS = 5 * 60_000
+const PAIR_SESSION_COOKIE = 'critique_code_pair'
+
+function readCookieValue(header: string | undefined, name: string): string | undefined {
+  if (!header) return undefined
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=')
+    if (idx <= 0) continue
+    if (part.slice(0, idx).trim() === name) {
+      try { return decodeURIComponent(part.slice(idx + 1).trim()) } catch { return undefined }
+    }
+  }
+  return undefined
 }
 
 export async function startCritiqueCodeWebServer(
@@ -256,12 +301,14 @@ export async function startCritiqueCodeWebServer(
     ? '127.0.0.1'
     : bindHostForAccess(access)
   const env = input.env ?? process.env
-  const pairing = access === 'pair' ? createPairingSecret() : undefined
+  const pairing = access === 'pair' ? createPairingSecret(undefined, (input.now ?? (() => new Date()))()) : undefined
+  const pairingRateLimiter = access === 'pair' ? createPairingRateLimiter({ maxAttempts: 5, windowMs: 60_000, lockoutMs: 5 * 60_000 }) : undefined
   let portalAdapters: CritiqueCodePortalAdapter[] = []
   let connectedPortals: CritiqueCodePortalKind[] = []
   let tunnelHandle: { url: string; close(): Promise<void> } | undefined
   let siteRelay: CritiqueCodeSiteRelay | undefined
   const siteEvents: Record<string, unknown>[] = []
+  let droppedSiteEvents = 0
   const siteEnabled = Boolean(input.site)
   const siteOfferCode = typeof input.site === 'object' ? input.site.offerCode?.trim() : undefined
   const siteFetch = typeof input.site === 'object' ? input.site.fetch : undefined
@@ -322,11 +369,37 @@ export async function startCritiqueCodeWebServer(
   const token = randomBytes(18).toString('base64url')
   const hub = new CritiqueCodeLineHub()
   const pushLine = (line: string) => input.attach?.push(line) ?? hub.push(line)
+  let steerAuthor: ((text: string) => Promise<boolean>) | undefined
+  const steerLine = async (line: string): Promise<boolean> => {
+    const hook = input.steer ?? input.attach?.steer ?? steerAuthor
+    if (hook && busy && !ended) {
+      try { if (await hook(line)) return true } catch { /* fall back to the queue */ }
+    }
+    return pushLine(line)
+  }
   const clients = new Set<ServerResponse>()
   const execs = new Map<string, PendingExec>()
   let busy = false
   let ended: string | undefined
   const changedPaths: string[] = []
+  let cachedTree: {
+    branch: string
+    files: Array<{ path: string; added: number; deleted: number; kind?: string; untracked?: boolean }>
+    added: number
+    deleted: number
+    at: number
+  } | null = null
+  const readCachedTree = (force = false) => {
+    const nowMs = Date.now()
+    if (!force && cachedTree && nowMs - cachedTree.at < 5_000) return cachedTree
+    try {
+      const tree = workingTreeChanges(repositoryRoot)
+      cachedTree = { ...tree, at: nowMs }
+      return cachedTree
+    } catch {
+      return cachedTree ?? { branch: 'unknown', files: [], added: 0, deleted: 0, at: nowMs }
+    }
+  }
   let lastReviewText = ''
   let lastConclusion: string | undefined
   let lastReviewRunId: string | undefined
@@ -344,11 +417,12 @@ export async function startCritiqueCodeWebServer(
   let completionOverridden = false
   let completionDigest: string | undefined
   let taskLimitation: string | undefined
-  let interruptAuthor: (() => Promise<void>) | undefined
+  let interruptAuthor: (() => Promise<void>) | undefined = input.attach?.interrupt
   let eventSeq = 0
   const eventLog: Array<{ id: number; event: AuthorUiEvent }> = []
   let approvalLog: ApprovalAuditEntry[] = []
   let sessionPatterns: string[] = []
+  let sessionPrefixes: string[] = []
   let termTimeoutMs = 60_000
   let reviewModels: string[] = [...initialReviewModels]
   let pendingExec: Omit<PendingExec, 'resolve'> | undefined
@@ -409,7 +483,11 @@ export async function startCritiqueCodeWebServer(
     for (const client of clients) client.write(payload)
     if (siteEnabled) {
       siteEvents.push(stamped)
-      if (siteEvents.length > 200) siteEvents.splice(0, siteEvents.length - 200)
+      if (siteEvents.length > 200) {
+        const overflow = siteEvents.length - 200
+        siteEvents.splice(0, overflow)
+        droppedSiteEvents += overflow
+      }
     }
     if (stamped.type === 'assistant_delta' && stamped.text) portalReply += stamped.text
     if (stamped.type === 'exec_request' && stamped.id && stamped.preview) {
@@ -457,6 +535,7 @@ export async function startCritiqueCodeWebServer(
   const emitChanges = () => {
     try {
       const tree = workingTreeChanges(repositoryRoot)
+      cachedTree = { ...tree, at: Date.now() }
       implemented = tree.files.length > 0
       if (completionDigest) {
         const expected = completionDigest
@@ -586,6 +665,12 @@ export async function startCritiqueCodeWebServer(
         input_tokens: event.usage.input_tokens,
         output_tokens: event.usage.output_tokens,
         reasoning_tokens: event.usage.reasoning_tokens,
+        ...(typeof event.usage.cache_read_tokens === 'number' && event.usage.cache_read_tokens > 0
+          ? { cache_read_tokens: event.usage.cache_read_tokens }
+          : {}),
+        ...(typeof event.usage.cache_write_tokens === 'number' && event.usage.cache_write_tokens > 0
+          ? { cache_write_tokens: event.usage.cache_write_tokens }
+          : {}),
         cost_usd: event.usage.cost_usd,
       })
       return
@@ -601,6 +686,7 @@ export async function startCritiqueCodeWebServer(
         tool_call_id: event.tool_call_id,
         tool_action: event.tool_action,
         detail: event.detail,
+        ...(typeof event.duration_ms === 'number' ? { duration_ms: event.duration_ms } : {}),
         phase: event.type === 'tool_started' ? 'started' : event.error ? 'failed' : 'completed',
       })
       if (event.tool_name === 'critique_task') {
@@ -618,7 +704,7 @@ export async function startCritiqueCodeWebServer(
     }
   }
 
-  const matchesSessionPattern = (preview: string) => sessionPatterns.includes(preview)
+  const matchesSessionPattern = (preview: string) => sessionPatterns.includes(preview) || matchesApprovalPrefix(preview, sessionPrefixes)
 
   const approveExec = async (request: AuthorExecRequest): Promise<AuthorExecDecision> => {
     const config = await loadCritiqueCodeRuntimeConfig(env)
@@ -633,11 +719,24 @@ export async function startCritiqueCodeWebServer(
       return 'approve'
     }
     return new Promise<AuthorExecDecision>((resolve) => {
+      const now = (input.now ?? (() => new Date()))()
+      const nowMs = now.getTime()
+      for (const [existingId, existing] of execs.entries()) {
+        if (Date.parse(existing.expires_at) <= nowMs) {
+          execs.delete(existingId)
+          if (pendingExec?.id === existingId) pendingExec = undefined
+          existing.resolve('deny')
+        }
+      }
       const id = randomBytes(9).toString('hex')
-      const pending = { id, purpose: request.purpose, preview: request.preview, resolve }
+      const expires_at = new Date(nowMs + EXEC_APPROVAL_TTL_MS).toISOString()
+      const args_digest = createHash('sha256').update(JSON.stringify({
+        id, request, repositoryRoot, activeId, expires_at, agent: siteRelay?.agentId, epoch: siteRelay?.sessionEpoch,
+      })).digest('hex')
+      const pending: PendingExec = { id, purpose: request.purpose, preview: request.preview, args_digest, chat_id: activeId, expires_at, resolve }
       execs.set(id, pending)
-      pendingExec = { id, purpose: request.purpose, preview: request.preview }
-      emit({ type: 'exec_request', id, purpose: request.purpose, preview: request.preview })
+      pendingExec = { id, purpose: request.purpose, preview: request.preview, args_digest, chat_id: activeId, expires_at }
+      emit({ type: 'exec_request', id, purpose: request.purpose, preview: request.preview, args_digest, expires_at } as AuthorUiEvent)
     })
   }
 
@@ -665,6 +764,7 @@ export async function startCritiqueCodeWebServer(
     sessions: sessionSummaries(),
     active_session_id: activeId,
     approval_patterns: [...sessionPatterns],
+    approval_prefixes: [...sessionPrefixes],
     exec_approval: execApproval,
     agent_mode: agentMode,
     autonomy,
@@ -685,6 +785,8 @@ export async function startCritiqueCodeWebServer(
   const tokenOk = (req: IncomingMessage) => {
     const header = req.headers['x-critique-code-token']
     if (typeof header === 'string' && header === token) return true
+    const cookieToken = readCookieValue(req.headers.cookie, PAIR_SESSION_COOKIE)
+    if (cookieToken && cookieToken === token) return true
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     return url.searchParams.get('token') === token
   }
@@ -756,12 +858,35 @@ export async function startCritiqueCodeWebServer(
         send(res, 404, { error: 'pairing is off' })
         return
       }
+      const now = (input.now ?? (() => new Date()))()
+      const clientKey = req.socket.remoteAddress || 'unknown'
+      const rateCheck = pairingRateLimiter?.check(clientKey, now.getTime())
+      if (rateCheck && !rateCheck.allowed) {
+        res.writeHead(429, {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+          'retry-after': String(Math.ceil(rateCheck.retryAfterMs / 1000)),
+        })
+        res.end(JSON.stringify({ error: 'too many pairing attempts; try again later' }))
+        return
+      }
+      if (isPairingExpired(pairing, now)) {
+        send(res, 410, { error: 'pairing pin expired; restart remote pairing' })
+        return
+      }
       const body = await readJson(req)
       if (!pinsMatch(pairing.pin, String(body.pin ?? ''))) {
+        pairingRateLimiter?.recordFailure(clientKey, now.getTime())
         send(res, 401, { error: 'bad pairing pin' })
         return
       }
-      send(res, 200, { ok: true, token, url: `/?token=${encodeURIComponent(token)}` })
+      pairingRateLimiter?.clear(clientKey)
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        'set-cookie': `${PAIR_SESSION_COOKIE}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/`,
+      })
+      res.end(JSON.stringify({ ok: true, token, url: '/' }))
       return
     }
     if (req.method === 'POST' && path === '/api/portal/inbound') {
@@ -898,9 +1023,46 @@ export async function startCritiqueCodeWebServer(
       chats.unshift(chat)
       activeId = chat.id
       persistChats()
-      pushLine(`/new ${chat.id}`)
+      pushLine(`/fork ${chat.id}`)
       emit({ type: 'session_load', id: chat.id, title: chat.title, events: chat.events, sessions: sessionSummaries() })
       send(res, 200, { ok: true, id: chat.id, sessions: sessionSummaries() })
+      return
+    }
+    if ((req.method === 'DELETE' && path.startsWith('/api/sessions/') && path !== '/api/sessions/delete')
+      || (req.method === 'POST' && path === '/api/sessions/delete')) {
+      let id: string
+      if (req.method === 'DELETE') {
+        try { id = decodeURIComponent(path.slice('/api/sessions/'.length)).trim() } catch { id = '' }
+      } else {
+        id = String((await readJson(req)).id ?? '').trim()
+      }
+      const index = chats.findIndex((item) => item.id === id)
+      if (!id || index < 0) {
+        send(res, 404, { error: 'unknown session' })
+        return
+      }
+      chats.splice(index, 1)
+      const wasActive = activeId === id
+      let created = false
+      if (chats.length === 0) {
+        chats.push({
+          id: randomBytes(6).toString('hex'),
+          title: 'New session',
+          created_at: (input.now ?? (() => new Date()))().toISOString(),
+          events: [],
+        })
+        created = true
+      }
+      if (wasActive) activeId = chats[Math.min(index, chats.length - 1)]!.id
+      persistChats()
+      if (wasActive) {
+        const next = activeChat()
+        if (!ended) pushLine(created ? `/new ${next.id}` : `/open ${next.id}`)
+        emit({ type: 'session_load', id: next.id, title: next.title, events: next.events, sessions: sessionSummaries() })
+      } else {
+        emit({ type: 'session_list', sessions: sessionSummaries(), id: activeId })
+      }
+      send(res, 200, { ok: true, deletedId: id, activeId, sessions: sessionSummaries() })
       return
     }
     if (req.method === 'POST' && path === '/api/sessions/select') {
@@ -1016,7 +1178,8 @@ export async function startCritiqueCodeWebServer(
     if (req.method === 'POST' && path === '/api/approval-patterns') {
       const body = await readJson(req)
       sessionPatterns = sessionPatterns.filter((pattern) => pattern !== body.remove)
-      send(res, 200, { ok: true, approval_patterns: [...sessionPatterns] })
+      sessionPrefixes = sessionPrefixes.filter((prefix) => prefix !== body.remove)
+      send(res, 200, { ok: true, approval_patterns: [...sessionPatterns], approval_prefixes: [...sessionPrefixes] })
       return
     }
     if (req.method === 'POST' && path === '/api/settings') {
@@ -1025,6 +1188,10 @@ export async function startCritiqueCodeWebServer(
       const nextMode = CRITIQUE_CODE_AGENT_MODES.find((item) => item === body.agent_mode)
       const nextAutonomy = CRITIQUE_CODE_AUTONOMY.find((item) => item === body.autonomy)
       const nextThinking = parseThinkingLevel(body.thinking_level)
+      if (access === 'pair' && (mode === 'always' || nextAutonomy === 'auto')) {
+        send(res, 403, { error: 'Change persistent permissions on the host.' })
+        return
+      }
       if (!mode && !nextMode && !nextAutonomy && !nextThinking) {
         send(res, 400, { error: 'settings required' })
         return
@@ -1049,7 +1216,7 @@ export async function startCritiqueCodeWebServer(
       send(res, 200, { ok: true, exec_approval: execApproval, agent_mode: agentMode, autonomy, thinking_level: thinkingLevel })
       return
     }
-    if (req.method === 'POST' && (path === '/api/prompt' || path === '/api/command')) {
+    if (req.method === 'POST' && (path === '/api/prompt' || path === '/api/command' || path === '/api/steer')) {
       const body = await readJson(req)
       const images = parseWebPromptImages(body.images)
       const text = String(body.text ?? body.prompt ?? '').trim() || (images.length > 0 ? 'Look at the attached image.' : '')
@@ -1059,6 +1226,10 @@ export async function startCritiqueCodeWebServer(
       }
       if (ended) {
         send(res, 409, { error: 'session ended' })
+        return
+      }
+      if (access === 'pair' && text.startsWith('/') && !/^\/(?:review(?: (?:all|since|critical|warnings))?|status|cost|diff|repair|logs|help)$/i.test(text)) {
+        send(res, 403, { error: 'Run this command on the host.' })
         return
       }
       let outbound = text
@@ -1104,14 +1275,14 @@ export async function startCritiqueCodeWebServer(
         nameActiveChat(text)
         emitGate()
       }
-      const queued = pushLine(
-        images.length > 0 && !text.startsWith('/')
-          ? wrapPromptWithImagePaths(
-            outbound,
-            await writeWebPromptImages({ home: critiqueCodeHome(env), images }),
-          )
-          : outbound,
-      )
+      const finalLine = images.length > 0 && !text.startsWith('/')
+        ? wrapPromptWithImagePaths(
+          outbound,
+          await writeWebPromptImages({ home: critiqueCodeHome(env), images }),
+        )
+        : outbound
+      const steering = (path === '/api/steer' || body.steer === true) && !text.startsWith('/')
+      const queued = steering ? await steerLine(finalLine) : pushLine(finalLine)
       send(res, queued ? 202 : 409, { ok: queued })
       return
     }
@@ -1122,6 +1293,23 @@ export async function startCritiqueCodeWebServer(
       const pending = execs.get(id)
       if (!pending) {
         send(res, 404, { error: 'unknown exec' })
+        return
+      }
+      const nowMs = (input.now ?? (() => new Date()))().getTime()
+      if (Date.parse(pending.expires_at) <= nowMs) {
+        execs.delete(id)
+        if (pendingExec?.id === id) pendingExec = undefined
+        pending.resolve('deny')
+        emit({ type: 'exec_resolved', id, decision: 'deny' })
+        send(res, 410, { error: 'approval request expired' })
+        return
+      }
+      if (decision === 'always' && access === 'pair') {
+        send(res, 403, { error: 'Change persistent permissions on the host.' })
+        return
+      }
+      if (pending.chat_id !== activeId || body.args_digest !== pending.args_digest) {
+        send(res, 409, { error: 'approval arguments changed' })
         return
       }
       const scope = body.scope === 'session' ? 'session' : body.scope === 'forever' ? 'forever' : 'once'
@@ -1135,10 +1323,15 @@ export async function startCritiqueCodeWebServer(
       }, input.now)
       if (decision === 'always') {
         if (scope === 'session') {
-          if (!sessionPatterns.includes(pending.preview)) sessionPatterns.push(pending.preview)
+          const prefix = body.allowPrefix === true ? extractCommandPrefix(pending.preview) : undefined
+          if (prefix) {
+            if (!sessionPrefixes.includes(prefix)) sessionPrefixes.push(prefix)
+          } else if (!sessionPatterns.includes(pending.preview)) sessionPatterns.push(pending.preview)
           pending.resolve('approve')
           emit({ type: 'exec_resolved', id, decision: 'approve' })
-          emit({ type: 'note', text: `This exact command is approved for this session. Revoke it in Settings → Approvals. Output is not Evidence.` })
+          emit({ type: 'note', text: prefix
+            ? `Commands starting with \`${prefix}\` are approved for this session. Revoke it in Settings → Approvals. Output is not Evidence.`
+            : `This exact command is approved for this session. Revoke it in Settings → Approvals. Output is not Evidence.` })
         } else {
           const config = await loadCritiqueCodeRuntimeConfig(env)
           const parsed = parseCritiqueCodeModels(model)[0]
@@ -1357,6 +1550,10 @@ export async function startCritiqueCodeWebServer(
           customOpenAi = { id: 'custom-openai', name, base_url: baseUrl }
         }
         await saveCritiqueCodeCredential({ home, kind: kind as CritiqueCodeCredentialKind, key })
+        try {
+          const driverModule = await import('./earendil-pi-driver.ts')
+          await driverModule.refreshCritiqueCodePiRuntimeAuth(env)
+        } catch { /* best-effort: a restart still picks the key up */ }
         const route = providerRouteForCredentialKind(kind as CritiqueCodeCredentialKind)
         if (route && body.activate !== false) {
           await activateProviderRoute(route, customOpenAi)
@@ -1513,12 +1710,29 @@ export async function startCritiqueCodeWebServer(
   let urls = pairingUrls({ port: portValue, token, addresses: lan })
   const portalHost = {
     push(line: string) {
-      if (!line.startsWith('/')) emit({ type: 'user', text: line })
+      if (!line.startsWith('/')) {
+        nameActiveChat(line)
+        emit({ type: 'user', text: line })
+      }
       return pushLine(line)
+    },
+    async steer(line: string) {
+      if (!line.startsWith('/')) {
+        nameActiveChat(line)
+        emit({ type: 'user', text: line })
+      }
+      return await steerLine(line)
     },
     approve(id: string, decision: 'approve' | 'deny' | 'always') {
       const pending = execs.get(id)
-      if (!pending) return false
+      if (!pending || pending.chat_id !== activeId) return false
+      if (Date.parse(pending.expires_at) <= (input.now ?? (() => new Date()))().getTime()) {
+        execs.delete(id)
+        if (pendingExec?.id === id) pendingExec = undefined
+        pending.resolve('deny')
+        emit({ type: 'exec_resolved', id, decision: 'deny' })
+        return false
+      }
       execs.delete(id)
       pendingExec = undefined
       const resolved: AuthorExecDecision = decision === 'deny' ? 'deny' : 'approve'
@@ -1534,7 +1748,128 @@ export async function startCritiqueCodeWebServer(
       emit({ type: 'interrupt', text: 'Stopping the author turn.' })
       void interruptAuthor?.()
     },
+    async requestDiff(filePath?: string) {
+      const tree = readCachedTree(true)
+      const DIFF_CAP = 22_000
+      try {
+        if (filePath) {
+          const patch = await workingTreeFilePatch(repositoryRoot, filePath)
+          const raw = patch.patch || '(No diff for this file.)'
+          const truncated = raw.length > DIFF_CAP
+          emit({
+            type: 'diff',
+            path: patch.path,
+            branch: tree.branch,
+            diff: truncated ? `${raw.slice(0, DIFF_CAP)}\n… (diff truncated)` : raw,
+            truncated,
+          })
+          return
+        }
+        if (tree.files.length === 0) {
+          emit({
+            type: 'diff',
+            branch: tree.branch,
+            diff: 'Working tree is clean — no uncommitted changes.',
+            truncated: false,
+          })
+          return
+        }
+        const chunks: string[] = []
+        let total = 0
+        let truncated = false
+        for (const file of tree.files.slice(0, 12)) {
+          const patch = await workingTreeFilePatch(repositoryRoot, file.path)
+          if (!patch.patch) continue
+          const block = `### ${file.path} (+${file.added} -${file.deleted})\n${patch.patch}`
+          if (total + block.length > DIFF_CAP) {
+            chunks.push(block.slice(0, Math.max(0, DIFF_CAP - total)))
+            truncated = true
+            break
+          }
+          chunks.push(block)
+          total += block.length + 2
+        }
+        if (tree.files.length > 12) truncated = true
+        emit({
+          type: 'diff',
+          branch: tree.branch,
+          diff: chunks.join('\n\n') || '(No textual diff available.)',
+          truncated,
+        })
+      } catch (error) {
+        emit({ type: 'error', text: error instanceof Error ? error.message : 'Could not read diff.' })
+      }
+    },
+    startReview(options?: { depth?: string; focus?: string[]; base_ref?: string }) {
+      const depth = REVIEW_DEPTHS.find((item) => item === options?.depth) ?? 'standard'
+      const cmd = formatReviewCommand({
+        depth,
+        ...(options?.focus && options.focus.length > 0 ? { focus: options.focus } : {}),
+        ...(options?.base_ref ? { base_ref: options.base_ref } : {}),
+      })
+      emit({ type: 'note', text: `Starting remote review (${cmd})…` })
+      pushLine(cmd)
+    },
+    startRepair() {
+      emit({ type: 'note', text: 'Starting remote repair…' })
+      pushLine('/repair')
+    },
+    async setModel(id: string) {
+      const parsed = parseCritiqueCodeModels(id)[0]
+      if (!parsed) {
+        emit({ type: 'error', text: `Unknown model: ${id}` })
+        return
+      }
+      try {
+        const config = await loadCritiqueCodeRuntimeConfig(env)
+        const route = routeForModel(parsed)
+        await saveCritiqueCodeRuntimeSettings({
+          home: critiqueCodeHome(env),
+          settings: settingsFromSelection({
+            route,
+            author: parsed,
+            review: reviewModels.flatMap((entry) => parseCritiqueCodeModels(entry)),
+            exec_approval: execApproval,
+            agent_mode: agentMode,
+            autonomy,
+            ...(config.settings?.custom_openai ? { custom_openai: config.settings.custom_openai } : {}),
+          }),
+        })
+        model = piModelId(parsed)
+        emit({ type: 'model', text: model, author_model: model, review_model: reviewModels[0] })
+        emit({ type: 'note', text: `Switched author model to ${model}.` })
+        if (!busy && !ended) {
+          pendingModelChoice = id
+          pushLine('/models')
+        }
+      } catch (error) {
+        emit({ type: 'error', text: error instanceof Error ? error.message : 'Could not switch model.' })
+      }
+    },
+    setThinking(level: string) {
+      const next = parseThinkingLevel(level)
+      if (!next) return
+      thinkingLevel = next
+      if (!ended) pushLine(`/thinking ${thinkingLevel}`)
+      emit({ type: 'note', text: `Thinking level set to ${thinkingLevel}.` })
+    },
+    newSession() {
+      if (ended) return
+      const chat: WebChat = {
+        id: randomBytes(6).toString('hex'),
+        title: 'New session',
+        created_at: (input.now ?? (() => new Date()))().toISOString(),
+        events: [],
+      }
+      chats.unshift(chat)
+      activeId = chat.id
+      persistChats()
+      emit({ type: 'session_reset', id: chat.id, title: chat.title, sessions: sessionSummaries() })
+      emit({ type: 'note', text: 'Started a fresh session.' })
+      pushLine(`/new ${chat.id}`)
+    },
     pendingExecId: () => pendingExec?.id,
+    pendingExecDigest: () => pendingExec?.args_digest,
     onMessage(message: { portal: string; from: string }) {
       emit({ type: 'note', text: `${message.portal} · ${message.from}` })
     },
@@ -1572,14 +1907,54 @@ export async function startCritiqueCodeWebServer(
         cwd: repositoryRoot,
         repository: basename(repositoryRoot),
         host: portalHost,
+        journalDirectory: join(storeRoot, 'relay'),
         takeEvents: () => siteEvents.splice(0, siteEvents.length),
-        snapshot: () => ({
-          busy,
-          model,
-          pending_exec: pendingExec
-            ? { id: pendingExec.id, preview: pendingExec.preview, purpose: pendingExec.purpose }
-            : null,
-        }),
+        takeDroppedEvents: () => {
+          const count = droppedSiteEvents
+          droppedSiteEvents = 0
+          return count
+        },
+        snapshot: () => {
+          const tree = readCachedTree()
+          const gate = currentGate()
+          return {
+            busy,
+            model,
+            review_model: reviewModels[0] ?? null,
+            thinking_level: thinkingLevel,
+            autonomy,
+            branch: tree.branch,
+            session_title: activeChat().title,
+            changed_count: tree.files.length,
+            added: tree.added,
+            deleted: tree.deleted,
+            changed_files: tree.files.slice(0, 40).map((file) => ({
+              path: file.path,
+              added: file.added,
+              deleted: file.deleted,
+              kind: file.kind ?? 'modified',
+            })),
+            models: modelChoices.slice(0, 24).map((choice) => ({
+              id: choice.id,
+              label: choice.label,
+            })),
+            gate: {
+              current: gate.current,
+              shippable: gate.shippable,
+              conclusion: lastConclusion ?? null,
+              promoted_count: lastFindings.filter((item) => item.status === 'promoted' || item.status === 'repairing').length,
+            },
+            pending_exec: pendingExec
+              ? {
+                  id: pendingExec.id,
+                  preview: pendingExec.preview,
+                  purpose: pendingExec.purpose,
+                  args_digest: pendingExec.args_digest,
+                  expires_at: pendingExec.expires_at,
+                }
+              : null,
+          }
+        },
         note: (message) => input.stderr.write(`${message}\n`),
       })
       if ('limitation' in startedSite) input.stderr.write(`${startedSite.limitation}\n`)
@@ -1602,39 +1977,7 @@ export async function startCritiqueCodeWebServer(
     input.stderr.write(`CritiqueCode web UI ${url}\nLoopback only. The author session stays in this process.\n`)
   }
 
-  const session = input.attach
-    ? Promise.resolve(undefined)
-    : runLocalCritiqueCodeAuthor({
-    cwd: repositoryRoot,
-    env,
-    stdout: input.stdout,
-    stderr: {
-      write(chunk: string) {
-        input.stderr.write(chunk)
-        const text = chunk.trim()
-        if (!text) return
-        if (/evidence harness|Repair Portfolio|none_promoted|not a correctness proof|transcript is withheld/i.test(text)) {
-          lastReviewText = text.slice(0, 4_000)
-          emit({ type: 'review', text: lastReviewText })
-        }
-      },
-    },
-    lines: hub,
-    driver: input.driver,
-    ...(input.review ? { review: input.review } : {}),
-    ...(input.now ? { now: input.now } : {}),
-    ...(input.checks ? { checks: input.checks } : {}),
-    ...(input.manifest ? { manifest: input.manifest } : {}),
-    host_tools: input.host_tools ?? 'discover',
-    ...(input.store_root ? { store_root: input.store_root } : {}),
-    ...(input.specialist_models ? { specialist_models: input.specialist_models } : {}),
-    ...(input.author_models
-      ? { author_models: input.author_models }
-      : bootAuthorModels.length > 0 ? { author_models: bootAuthorModels } : {}),
-    get_review_models: () => reviewModels.flatMap((id) => parseCritiqueCodeModels(id)),
-    approve_exec: approveExec,
-    bind_interrupt: (abort) => { interruptAuthor = abort },
-    on_controller: (event) => {
+  const onController = (event: Parameters<NonNullable<Parameters<typeof runLocalCritiqueCodeAuthor>[0]['on_controller']>>[0]) => {
       if (event.type === 'lifecycle') {
         if (event.checking !== undefined) checking = event.checking
         if (event.completion_verified !== undefined) completionVerified = event.completion_verified
@@ -1710,7 +2053,50 @@ export async function startCritiqueCodeWebServer(
         })
         emitGate()
       }
+    }
+
+  const bridge: CritiqueCodeWebBridge = {
+    emitKernelEvent: mapKernel,
+    emitController: onController,
+    emitNote(message) { emit({ type: 'note', text: message }) },
+    setTurnState: updateBusy,
+    requestExecApproval: approveExec,
+  }
+
+  const session = input.attach
+    ? Promise.resolve(undefined)
+    : runLocalCritiqueCodeAuthor({
+    cwd: repositoryRoot,
+    env,
+    stdout: input.stdout,
+    stderr: {
+      write(chunk: string) {
+        input.stderr.write(chunk)
+        const text = chunk.trim()
+        if (!text) return
+        if (/evidence harness|Repair Portfolio|none_promoted|not a correctness proof|transcript is withheld/i.test(text)) {
+          lastReviewText = text.slice(0, 4_000)
+          emit({ type: 'review', text: lastReviewText })
+        }
+      },
     },
+    lines: hub,
+    driver: input.driver,
+    ...(input.review ? { review: input.review } : {}),
+    ...(input.now ? { now: input.now } : {}),
+    ...(input.checks ? { checks: input.checks } : {}),
+    ...(input.manifest ? { manifest: input.manifest } : {}),
+    host_tools: input.host_tools ?? 'discover',
+    ...(input.store_root ? { store_root: input.store_root } : {}),
+    ...(input.specialist_models ? { specialist_models: input.specialist_models } : {}),
+    ...(input.author_models
+      ? { author_models: input.author_models }
+      : bootAuthorModels.length > 0 ? { author_models: bootAuthorModels } : {}),
+    get_review_models: () => reviewModels.flatMap((id) => parseCritiqueCodeModels(id)),
+    approve_exec: approveExec,
+    bind_interrupt: (abort) => { interruptAuthor = abort },
+    bind_steer: (steer) => { steerAuthor = steer },
+    on_controller: onController,
     on_kernel_event: mapKernel,
     on_turn_state: updateBusy,
     on_note(message) { emit({ type: 'note', text: message }) },
@@ -1738,17 +2124,12 @@ export async function startCritiqueCodeWebServer(
   })
 
   if (siteRelay?.url && input.open !== false) {
-    try {
-      spawn('open', [siteRelay.url], { stdio: 'ignore', detached: true }).unref()
-    } catch {
+    if (!openBrowser(siteRelay.url)) {
       input.stderr.write(`Open ${siteRelay.url} in your browser to control this laptop.\n`)
     }
   } else if (input.open !== false && access === 'loopback') {
-    try {
-      spawn('open', [url], { stdio: 'ignore', detached: true }).unref()
-    } catch {
-      // User can paste the loopback URL.
-    }
+    // Best effort; the user can paste the loopback URL.
+    openBrowser(url)
   }
 
   return {
@@ -1760,6 +2141,7 @@ export async function startCritiqueCodeWebServer(
     ...(urls.tunnel ? { tunnel_url: urls.tunnel } : {}),
     ...(connectedPortals.length > 0 ? { portals: connectedPortals } : {}),
     ...(siteRelay ? { site: { agentId: siteRelay.agentId, origin: siteRelay.origin, url: siteRelay.url } } : {}),
+    bridge,
     async close() {
       hub.close()
       for (const adapter of portalAdapters) await adapter.stop().catch(() => undefined)

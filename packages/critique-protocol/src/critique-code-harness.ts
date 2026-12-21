@@ -106,9 +106,15 @@ export const critiqueCodeReviewReportSchema = z.object({
     || value.proof_budget.remaining_units !== value.proof_budget.limit_units - spent || spent > value.proof_budget.limit_units) {
     context.addIssue({ code: z.ZodIssueCode.custom, path: ['proof_budget'], message: 'Top-level proof budget must equal all Campaign spend.' })
   }
-  const failedCases = value.cases.some((item) => item.status === 'failed')
+  const incompleteCases = value.cases.some((item) =>
+    item.status === 'failed'
+    || item.decision?.outcome === 'followup_requested'
+    || item.decision?.outcome === 'stale'
+    || (item.campaign.status !== 'complete'
+      && !item.decision?.promoted
+      && item.decision?.outcome !== 'refuted'))
   const expectedStatus = value.panel.status === 'failed' ? 'failed'
-    : value.panel.status === 'partial' || failedCases ? 'partial' : 'complete'
+    : value.panel.status === 'partial' || incompleteCases ? 'partial' : 'complete'
   if (value.status !== expectedStatus) {
     context.addIssue({ code: z.ZodIssueCode.custom, path: ['status'], message: `Review status must be ${expectedStatus}.` })
   }
@@ -131,10 +137,31 @@ export const critiqueCodeReviewReportSchema = z.object({
   }
 })
 
+export const critiqueCodePreflightPhaseSchema = z.enum(['gate_only', 'complete'])
+
+/**
+ * Preflight record carried by CritiqueCode review Outcomes. `phase` is optional
+ * for read compatibility (absent means complete): `gate_only` marks a record
+ * whose blocking gate checks finished while advisory checks were still running,
+ * and `complete` marks a record with every routed check settled. Every base
+ * Preflight invariant still applies.
+ */
+export const critiqueCodePhasedPreflightSchema = critiqueCodePreflightSchema.innerType()
+  .extend({ phase: critiqueCodePreflightPhaseSchema.optional() })
+  .strict()
+  .superRefine((value, context) => {
+    const { phase: _phase, ...base } = value
+    const parsed = critiqueCodePreflightSchema.safeParse(base)
+    if (parsed.success) return
+    for (const issue of parsed.error.issues) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: issue.path, message: issue.message })
+    }
+  })
+
 export const critiqueCodeReviewOutcomeSchema = z.object({
   schema_version: z.literal('critique.code-review-outcome.v1'),
   route: critiqueCodeReviewRouteSchema,
-  preflight: critiqueCodePreflightSchema,
+  preflight: critiqueCodePhasedPreflightSchema,
   status: z.enum(['deterministic_complete', 'blocked', 'reviewed', 'failed']),
   report: critiqueCodeReviewReportSchema.optional(),
   completed_at: z.string().datetime(),
@@ -162,3 +189,5 @@ export type CritiqueCodeReviewCase = z.infer<typeof critiqueCodeReviewCaseSchema
 export type CritiqueCodeFinding = z.infer<typeof critiqueCodeFindingSchema>
 export type CritiqueCodeReviewReport = z.infer<typeof critiqueCodeReviewReportSchema>
 export type CritiqueCodeReviewOutcome = z.infer<typeof critiqueCodeReviewOutcomeSchema>
+export type CritiqueCodePreflightPhase = z.infer<typeof critiqueCodePreflightPhaseSchema>
+export type CritiqueCodePhasedPreflight = z.infer<typeof critiqueCodePhasedPreflightSchema>

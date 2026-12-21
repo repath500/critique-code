@@ -2,44 +2,48 @@ import { parseArgs } from 'node:util'
 
 import { critiqueDepthSchema, reviewFocusSchema, type CritiqueDepth, type ReviewFocus, type SpecialistModelIdentity } from '@critique/protocol'
 
-import { parseCritiqueCodeModels } from './critique-code-kernel.ts'
-import {
-  runLocalCritiqueCodeAuthor,
-  type CritiqueCodeLocalAuthorResult,
-} from './critique-code-local-author.ts'
-import {
-  formatCritiqueCliSidecarReport,
-  runCritiqueCliSidecar,
-} from './critique-code-cli-sidecar.ts'
-import {
-  runLocalCritiqueCodeRepair,
-  type CritiqueCodeLocalRepairResult,
-} from './critique-code-local-repair.ts'
-import {
+import type { runLocalCritiqueCodeAuthor, CritiqueCodeLocalAuthorResult } from './critique-code-local-author.ts'
+import type { runLocalCritiqueCodeRepair, CritiqueCodeLocalRepairResult } from './critique-code-local-repair.ts'
+import type {
   discoverLocalCritiqueCodeCapabilities,
   runLocalCritiqueCodeReview,
-  type CritiqueCodeLocalReviewResult,
+  CritiqueCodeLocalReviewResult,
 } from './critique-code-local-session.ts'
 import type { PiKernelDriver } from './pi-session-harness.ts'
-import {
-  createInteractiveSettingsUi,
-  runCritiqueCodeSettingsSession,
-} from './critique-code-settings-tui.ts'
-import {
-  discoverCritiqueCodeSkills,
-  formatCritiqueCodeSkillsList,
-  importCritiqueCodeSkills,
-} from './critique-code-skills.ts'
-import { ensureCritiqueInferenceConnected } from './critique-code-device-login.ts'
-import {
-  startCritiqueCodeWebServer,
-  type CritiqueCodeWebServer,
-} from './critique-code-web-server.ts'
+import type { startCritiqueCodeWebServer, CritiqueCodeWebServer } from './critique-code-web-server.ts'
 import type { CritiqueCodePortalKind } from './critique-code-portals.ts'
-import { runHeadlessAuthorFromFiles } from './critique-code-headless-author.ts'
+import type { callCritiqueCodeConnection } from './critique-code-connections.ts'
+import { looksLikeWorkReference } from '../connections/references.ts'
+import {
+  critiqueCodeCommandHelp,
+  critiqueCodeCompletionScript,
+  critiqueCodeHelpText,
+  formatCritiqueCodeUsageError,
+} from './critique-code-cli-help.ts'
+import type { CritiqueCodeReportFormat, CritiqueCodeSeverity } from './critique-code-cli-report.ts'
+import { CRITIQUE_CODE_VERSION } from './critique-code-version.ts'
+
+// Command modules load on demand: `review` never pays for the author session or
+// the web UI, and `--help` never pays for the harness. esbuild code-splits each
+// of these into its own chunk.
+const load = {
+  author: () => import('./critique-code-local-author.ts'),
+  repair: () => import('./critique-code-local-repair.ts'),
+  session: () => import('./critique-code-local-session.ts'),
+  sidecar: () => import('./critique-code-cli-sidecar.ts'),
+  settings: () => import('./critique-code-settings-tui.ts'),
+  skills: () => import('./critique-code-skills.ts'),
+  login: () => import('./critique-code-device-login.ts'),
+  web: () => import('./critique-code-web-server.ts'),
+  headless: () => import('./critique-code-headless-author.ts'),
+  connections: () => import('./critique-code-connections.ts'),
+  kernel: () => import('./critique-code-kernel.ts'),
+  report: () => import('./critique-code-cli-report.ts'),
+}
 
 export const CRITIQUE_CODE_EXIT = {
   ok: 0,
+  findings: 1,
   usage: 2,
   kernel_required: 3,
   blocked: 4,
@@ -49,99 +53,25 @@ export const CRITIQUE_CODE_EXIT = {
 export type CritiqueCodeProgramIo = {
   argv: readonly string[]
   cwd: string
-  stdout: { write(chunk: string): void }
-  stderr: { write(chunk: string): void }
+  stdout: { write(chunk: string): void; isTTY?: boolean; columns?: number }
+  stderr: { write(chunk: string): void; isTTY?: boolean }
   stdin?: NodeJS.ReadableStream & { isTTY?: boolean }
   env?: NodeJS.ProcessEnv
   review?: typeof runLocalCritiqueCodeReview
   repair?: typeof runLocalCritiqueCodeRepair
   chat?: typeof runLocalCritiqueCodeAuthor
   capabilities?: typeof discoverLocalCritiqueCodeCapabilities
+  connections?: typeof callCritiqueCodeConnection
   driver?: PiKernelDriver
   lines?: AsyncIterable<string> | readonly string[]
   web?: typeof startCritiqueCodeWebServer
 }
 
-const helpText = `critique-code — CritiqueCode author agent
-
-This is not the Critique CLI (\`critique\`). That sidecar stays on its own
-package and binary (\`@critiquedotsh/cli\`). CritiqueCode is \`@critiquedotsh/harness\`.
-From a session, \`/critique\` and \`critique_cli\` spawn the installed \`critique\`
-binary. That is optional sidecar review, not a substitute for \`/review\`.
-
-Usage:
-  pnpm critique-code
-  pnpm --filter @critiquedotsh/harness start
-  critique-code | critique-code chat [--intent <text>] [--models provider/model,...] [--cwd <dir>] [--store <dir>] [--voice] [--json]
-  critique-code author --headless --task <task.json> [--result <result.json>] [--cwd <dir>]
-  critique-code web [--port <n>] [--cwd <dir>] [--store <dir>] [--models ...]
-  critique-code remote [--lan] [--anywhere] [--slack] [--telegram] [--port <n>] [--cwd <dir>] [--store <dir>] [--models ...]
-  critique-code connect [CODE] [--port <n>] [--cwd <dir>]
-  critique-code slack [--port <n>] [--cwd <dir>]
-  critique-code telegram [--port <n>] [--cwd <dir>]
-  critique-code login
-  critique-code settings | keys | models
-  critique-code review [--depth quick|standard|paranoid] [--focus general,security] [--models provider/model,...] [--base <ref>] [--intent <text>] [--cwd <dir>] [--store <dir>]
-  critique-code repair <review-run-id> [--store <dir>] [--cwd <dir>] [--models provider/model,...]
-  critique-code critique [sidecar argv...] [--cwd <dir>]
-  critique-code capabilities [--cwd <dir>]
-  critique-code skills [--cwd <dir>]
-  critique-code import-skills [--cwd <dir>]
-  critique-code help
-
-Interactive author commands:
-  / or /help        Command picker (slash lines are never sent to the model)
-  /voice            Talk; Qwen3 ASR transcribes one prompt (bundled ffmpeg)
-  /voice on         Keep listening after each reply
-  /review [since]   Evidence harness on changes since the last review checkpoint
-  /review all       Evidence harness on the current working tree even if unchanged
-  /critique         Spawn the Critique CLI sidecar (\`critique review --json\`)
-  /review critical  Since-review, then show critical and high findings
-  /checkpoint       Snapshot working tree + conversation; /rollback restores
-  /status /doctor   Session health and self-diagnostic
-  /dismiss          Persist a false-positive so it stays gone
-  /watch on         Review on file save
-  /repair           Verified repair of promoted findings (not auto-applied chatter)
-  /ship             Review, then end if the controller allows
-  /remote           Attach critique.sh/connect to this laptop (Critique Remote)
-  /connect [CODE]   Attach critique.sh/connect to this laptop
-  /slack            Attach Slack Socket Mode to this session
-  /telegram         Attach a Telegram bot to this session
-  /login            Connect Critique Inference in the browser (no key paste)
-  /settings         TUI for provider keys, route, and models
-  /models           Pick the author/review model
-  /keys             Store OpenAI, OpenRouter, Anthropic, or other BYOK keys
-  /skills           Built-in code review plus Claude Code / Codex / Cursor imports
-  /done             End after a review
-  /exit
-
-Interactive TTY author sessions keep stdout quiet; pass --json for the session envelope.
-\`critique-code web\` serves a loopback browser UI on 127.0.0.1. The author kernel still runs in this process.
-\`critique-code remote\` attaches Critique Remote: this laptop stays the agent, critique.sh/connect is the remote. Browser sign-in runs in this terminal when needed; on --lan you can also approve from the phone with /login. Use --lan for same-Wi-Fi PIN pairing, --anywhere for your cloudflared/ngrok.
-\`critique-code connect [CODE]\` registers this PC on critique.sh/connect. The website is a remote; the kernel stays here.
-\`critique-code slack\` / \`critique-code telegram\` open outbound bots so you can DM the agent from those apps. The kernel stays here.
-Other commands print JSON on stdout. Live chrome goes to stderr.
-Author implements, then the controller forces review + verified repair.
-none_promoted is not a correctness proof.
-Default route is Critique Inference (critique/auto) after website approval or a crt_ / CRITIQUE_API_KEY.
-Connect several BYOK providers with /keys or Settings → Connections, then switch routes without pasting keys again. OpenRouter default is deepseek/deepseek-v4.1-flash.
-Direct routes: OpenRouter, Anthropic, OpenAI, Google Gemini, xAI, Groq, DeepSeek, LLM Gateway, Vercel AI Gateway, and custom OpenAI-compatible endpoints.
-Environment keys are also detected: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY, XAI_API_KEY, GROQ_API_KEY, DEEPSEEK_API_KEY, AI_GATEWAY_API_KEY, LLM_GATEWAY_API_KEY, or CUSTOM_OPENAI_API_KEY.
-Stored keys live in ~/.critique/code/auth.json, not the repository.
-Specialist models may also be set with CRITIQUE_CODE_MODELS or --models (provider:family:model_id or provider/model).
-Live Pi uses the open-source Pi coding agent library (@earendil-works/pi-coding-agent)
-from earendil-works — the same Pi project as the Pi CLI. CritiqueCode imports that
-library instead of spawning \`pi\`. Set CRITIQUE_CODE_PI_DRIVER=off to disable.
-If the package is not in this workspace's pnpm store, install it with
-\`npm install --prefix packages/critique-code/.vendor\`.
-Project REVIEW_GUIDELINES.md is loaded as a review constraint, not as a Pi extension.
-Author skills: built-in code-review, plus SKILL.md folders from Claude Code, Codex, Cursor, OpenCode, and ~/.critique/code/skills.
-Exit 3 is kernel_required; exit 4 is blocked/partial; exit 5 is infrastructure_error/failed review.
-`
-
 type ParsedInvocation =
-  | { command: 'help' }
-  | { command: 'usage'; error: string }
+  | { command: 'help'; topic?: string }
+  | { command: 'version' }
+  | { command: 'completion'; shell?: string }
+  | { command: 'usage'; error: string; topic?: string; unknown?: string }
   | { command: 'headless'; task_path: string; result_path: string; cwd?: string }
   | {
       command: 'chat'
@@ -151,8 +81,9 @@ type ParsedInvocation =
       author_models?: SpecialistModelIdentity[]
       store_root?: string
       voice?: boolean
+      fresh?: boolean
     }
-  | { command: 'repair'; review_run_id: string; cwd?: string; store_root?: string; specialist_models?: SpecialistModelIdentity[] }
+  | { command: 'repair'; review_run_id: string; cwd?: string; store_root?: string; specialist_models?: SpecialistModelIdentity[]; format?: CritiqueCodeReportFormat }
   | { command: 'cli'; argv: string[]; cwd?: string }
   | {
       command: 'review'
@@ -163,8 +94,13 @@ type ParsedInvocation =
       review_focus?: ReviewFocus[]
       specialist_models?: SpecialistModelIdentity[]
       store_root?: string
+      format?: CritiqueCodeReportFormat
+      fail_on?: CritiqueCodeSeverity
+      only?: CritiqueCodeSeverity[]
     }
-  | { command: 'capabilities'; cwd?: string }
+  | { command: 'capabilities'; cwd?: string; format?: CritiqueCodeReportFormat }
+  | { command: 'cache'; action: 'status' | 'clear'; target: 'index' | 'git' | 'all'; format?: CritiqueCodeReportFormat }
+  | { command: 'connections'; action: import('./critique-code-connections.ts').ConnectionAction; query?: string; provider?: 'linear' | 'sentry' | 'vercel' | 'slack'; team?: string; repository?: string; destination?: string; body?: string; previewHash?: string; threadTs?: string; channel?: string; issueIdentifier?: string; stateName?: string; yes?: boolean; cwd?: string }
   | { command: 'skills'; cwd?: string; import?: boolean }
   | { command: 'settings'; start?: 'home' | 'keys' | 'models' | 'login' }
   | {
@@ -182,12 +118,13 @@ type ParsedInvocation =
       surface?: 'connect' | 'remote' | 'slack' | 'telegram'
     }
 
+const VALUE_FLAGS = new Set(['--depth', '--base', '--intent', '--cwd', '--store', '--focus', '--models', '--repair', '--port', '--task', '--result', '--team', '--repository', '--destination', '--body', '--preview-hash', '--thread-ts', '--channel', '--issue', '--state', '--format', '--fail-on', '--only'])
+
 function firstPositional(argv: readonly string[]): string | undefined {
-  const valueFlags = new Set(['--depth', '--base', '--intent', '--cwd', '--store', '--focus', '--models', '--repair', '--port', '--task', '--result'])
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]!
     if (arg === '--') return argv[index + 1]
-    if (valueFlags.has(arg)) {
+    if (VALUE_FLAGS.has(arg)) {
       index += 1
       continue
     }
@@ -210,7 +147,7 @@ function parseCritiquePassthrough(argv: readonly string[]): ParsedInvocation {
       }
       if (arg === '--cwd' || arg.startsWith('--cwd=')) {
         cwd = arg === '--cwd' ? argv[++index] : arg.slice('--cwd='.length)
-        if (!cwd) return { command: 'usage', error: '--cwd requires a directory.' }
+        if (!cwd) return { command: 'usage', error: '--cwd requires a directory.', topic: 'critique' }
         continue
       }
       if (arg === '--store' || arg.startsWith('--store=') || arg === '--json' || arg === '--help' || arg === '-h') {
@@ -224,7 +161,30 @@ function parseCritiquePassthrough(argv: readonly string[]): ParsedInvocation {
   return { command: 'cli', argv: sidecar, ...(cwd ? { cwd } : {}) }
 }
 
-function parseInvocation(argv: readonly string[]): ParsedInvocation {
+const MODELS_ERROR = 'Models must be a comma-separated provider:family:model_id or provider/model list, or a JSON array.'
+
+/** Only loads the kernel module (and the whole harness behind it) when --models is present. */
+async function parseModelsFlag(models: string | undefined): Promise<{ models?: SpecialistModelIdentity[]; error?: string }> {
+  if (!models) return {}
+  try {
+    const { parseCritiqueCodeModels } = await load.kernel()
+    const parsed = parseCritiqueCodeModels(models)
+    return parsed.length === 0 ? { error: MODELS_ERROR } : { models: parsed }
+  } catch {
+    return { error: MODELS_ERROR }
+  }
+}
+
+const SEVERITY_VALUES = ['critical', 'high', 'medium', 'low'] as const
+const FORMAT_VALUES = ['text', 'json', 'markdown', 'sarif', 'github', 'agent'] as const
+
+/** Exported for tests and the fast entry path; never loads command modules. */
+export function isCritiqueCodeVersionRequest(argv: readonly string[]): boolean {
+  return argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v' || argv[0] === 'version')
+}
+
+async function parseInvocation(argv: readonly string[]): Promise<ParsedInvocation> {
+  if (isCritiqueCodeVersionRequest(argv)) return { command: 'version' }
   if (firstPositional(argv) === 'critique') {
     return parseCritiquePassthrough(argv)
   }
@@ -243,7 +203,12 @@ function parseInvocation(argv: readonly string[]): ParsedInvocation {
         focus: { type: 'string' },
         models: { type: 'string' },
         help: { type: 'boolean', short: 'h' },
+        version: { type: 'boolean', short: 'v' },
         json: { type: 'boolean' },
+        format: { type: 'string' },
+        'fail-on': { type: 'string' },
+        only: { type: 'string' },
+        new: { type: 'boolean' },
         voice: { type: 'boolean' },
         repair: { type: 'string' },
         port: { type: 'string' },
@@ -257,43 +222,63 @@ function parseInvocation(argv: readonly string[]): ParsedInvocation {
         headless: { type: 'boolean' },
         task: { type: 'string' },
         result: { type: 'string' },
+        team: { type: 'string' },
+        repository: { type: 'string' },
+        destination: { type: 'string' },
+        body: { type: 'string' },
+        'preview-hash': { type: 'string' },
+        'thread-ts': { type: 'string' },
+        channel: { type: 'string' },
+        issue: { type: 'string' },
+        state: { type: 'string' },
+        yes: { type: 'boolean' },
       },
     })
   } catch (error) {
-    return { command: 'usage', error: error instanceof Error ? error.message : String(error) }
-  }
-  if (parsed.values.help || parsed.positionals[0] === 'help') {
-    return { command: 'help' }
-  }
-  if (parsed.values.repair && parsed.values.repair !== 'none') {
-    return { command: 'usage', error: 'critique-code review is read-only; use `critique-code repair <review-run-id>` for explicit repair.' }
+    const message = error instanceof Error ? error.message : String(error)
+    const unknownFlag = /Unknown option '([^']+)'/.exec(message)?.[1]
+    return {
+      command: 'usage',
+      error: unknownFlag ? `Unknown option ${unknownFlag}.` : message,
+      ...(firstPositional(argv) ? { topic: firstPositional(argv) } : {}),
+    }
   }
   const command = parsed.positionals[0]
+  if (parsed.values.version && !command) return { command: 'version' }
+  if (command === 'help') {
+    return { command: 'help', ...(parsed.positionals[1] ? { topic: parsed.positionals[1] } : {}) }
+  }
+  if (parsed.values.help) {
+    return { command: 'help', ...(command ? { topic: command } : {}) }
+  }
+  if (command === 'completion') {
+    return { command: 'completion', ...(parsed.positionals[1] ? { shell: parsed.positionals[1] } : {}) }
+  }
+  if (parsed.values.repair && parsed.values.repair !== 'none') {
+    return { command: 'usage', error: 'critique-code review is read-only; use `critique-code repair <review-run-id>` for explicit repair.', topic: 'repair' }
+  }
   const cwd = stringFlag(parsed.values.cwd)
   const intent = stringFlag(parsed.values.intent)
   const storeRoot = stringFlag(parsed.values.store)
   const models = stringFlag(parsed.values.models)
   const taskPath = stringFlag(parsed.values.task)
   const resultPath = stringFlag(parsed.values.result)
+  const formatRaw = parsed.values.json ? 'json' : stringFlag(parsed.values.format)
+  if (formatRaw && !(FORMAT_VALUES as readonly string[]).includes(formatRaw)) {
+    return { command: 'usage', error: `Format must be ${FORMAT_VALUES.join(', ')}.`, ...(command ? { topic: command } : {}) }
+  }
+  const format = formatRaw as CritiqueCodeReportFormat | undefined
   if (command === 'headless' || (command === 'author' && parsed.values.headless)) {
-    if (!taskPath) return { command: 'usage', error: 'Headless author requires --task <path>.' }
+    if (!taskPath) return { command: 'usage', error: 'Headless author requires --task <path>.', topic: 'author' }
     return {
       command: 'headless', task_path: taskPath, result_path: resultPath ?? 'critique-author-result.json',
       ...(cwd ? { cwd } : {}),
     }
   }
   if (!command || command === 'chat') {
-    let specialist_models: SpecialistModelIdentity[] | undefined
-    if (models) {
-      try {
-        specialist_models = parseCritiqueCodeModels(models)
-        if (specialist_models.length === 0) {
-          return { command: 'usage', error: 'Models must be a comma-separated provider:family:model_id or provider/model list, or a JSON array.' }
-        }
-      } catch {
-        return { command: 'usage', error: 'Models must be a comma-separated provider:family:model_id or provider/model list, or a JSON array.' }
-      }
-    }
+    const parsedModels = await parseModelsFlag(models)
+    if (parsedModels.error) return { command: 'usage', error: parsedModels.error, topic: 'chat' }
+    const specialist_models = parsedModels.models
     return {
       command: 'chat',
       ...(cwd ? { cwd } : {}),
@@ -301,40 +286,34 @@ function parseInvocation(argv: readonly string[]): ParsedInvocation {
       ...(specialist_models ? { specialist_models, author_models: specialist_models } : {}),
       ...(storeRoot ? { store_root: storeRoot } : {}),
       ...(parsed.values.voice ? { voice: true } : {}),
+      ...(parsed.values.new ? { fresh: true } : {}),
     }
   }
   if (command === 'repair') {
     const reviewRunId = parsed.positionals[1]
     if (!reviewRunId) {
-      return { command: 'usage', error: 'critique-code repair requires a stored review run id.' }
+      return { command: 'usage', error: 'critique-code repair requires a stored review run id.', topic: 'repair' }
     }
     if (!/^review_[A-Za-z0-9_-]{1,128}$/.test(reviewRunId)) {
-      return { command: 'usage', error: 'Repair run id must be a stored CritiqueCode review identity.' }
+      return { command: 'usage', error: 'Repair run id must be a stored CritiqueCode review identity.', topic: 'repair' }
     }
-    let specialist_models: SpecialistModelIdentity[] | undefined
-    if (models) {
-      try {
-        specialist_models = parseCritiqueCodeModels(models)
-        if (specialist_models.length === 0) {
-          return { command: 'usage', error: 'Models must be a comma-separated provider:family:model_id or provider/model list, or a JSON array.' }
-        }
-      } catch {
-        return { command: 'usage', error: 'Models must be a comma-separated provider:family:model_id or provider/model list, or a JSON array.' }
-      }
-    }
+    const parsedModels = await parseModelsFlag(models)
+    if (parsedModels.error) return { command: 'usage', error: parsedModels.error, topic: 'repair' }
+    const specialist_models = parsedModels.models
     return {
       command: 'repair',
       review_run_id: reviewRunId,
       ...(cwd ? { cwd } : {}),
       ...(storeRoot ? { store_root: storeRoot } : {}),
       ...(specialist_models ? { specialist_models } : {}),
+      ...(format ? { format } : {}),
     }
   }
   if (command === 'review') {
     const depthRaw = stringFlag(parsed.values.depth)
     const depth = depthRaw ? critiqueDepthSchema.safeParse(depthRaw) : undefined
     if (depth && !depth.success) {
-      return { command: 'usage', error: 'Depth must be quick, standard, or paranoid.' }
+      return { command: 'usage', error: 'Depth must be quick, standard, or paranoid.', topic: 'review' }
     }
     const focus = stringFlag(parsed.values.focus)
     let review_focus: ReviewFocus[] | undefined
@@ -342,20 +321,26 @@ function parseInvocation(argv: readonly string[]): ParsedInvocation {
       try {
         review_focus = parseCritiqueCodeFocus(focus)
       } catch {
-        return { command: 'usage', error: 'Focus must be a comma-separated list of general, stress, security, performance, reliability.' }
+        return { command: 'usage', error: 'Focus must be a comma-separated list of general, stress, security, performance, reliability.', topic: 'review' }
       }
     }
-    let specialist_models: SpecialistModelIdentity[] | undefined
-    if (models) {
+    const failOnRaw = stringFlag(parsed.values['fail-on'])
+    if (failOnRaw && !(SEVERITY_VALUES as readonly string[]).includes(failOnRaw)) {
+      return { command: 'usage', error: `--fail-on must be ${SEVERITY_VALUES.join(', ')}.`, topic: 'review' }
+    }
+    const onlyRaw = stringFlag(parsed.values.only)
+    let only: CritiqueCodeSeverity[] | undefined
+    if (onlyRaw) {
       try {
-        specialist_models = parseCritiqueCodeModels(models)
-        if (specialist_models.length === 0) {
-          return { command: 'usage', error: 'Models must be a comma-separated provider:family:model_id or provider/model list, or a JSON array.' }
-        }
-      } catch {
-        return { command: 'usage', error: 'Models must be a comma-separated provider:family:model_id or provider/model list, or a JSON array.' }
+        const { parseCritiqueCodeOnlyFilter } = await load.report()
+        only = parseCritiqueCodeOnlyFilter(onlyRaw)
+      } catch (error) {
+        return { command: 'usage', error: error instanceof Error ? error.message : 'Invalid --only filter.', topic: 'review' }
       }
     }
+    const parsedModels = await parseModelsFlag(models)
+    if (parsedModels.error) return { command: 'usage', error: parsedModels.error, topic: 'review' }
+    const specialist_models = parsedModels.models
     const baseRef = stringFlag(parsed.values.base)
     return {
       command: 'review',
@@ -366,10 +351,38 @@ function parseInvocation(argv: readonly string[]): ParsedInvocation {
       ...(review_focus ? { review_focus } : {}),
       ...(specialist_models ? { specialist_models } : {}),
       ...(storeRoot ? { store_root: storeRoot } : {}),
+      ...(format ? { format } : {}),
+      ...(failOnRaw ? { fail_on: failOnRaw as CritiqueCodeSeverity } : {}),
+      ...(only ? { only } : {}),
     }
   }
   if (command === 'capabilities') {
-    return { command: 'capabilities', ...(cwd ? { cwd } : {}) }
+    return { command: 'capabilities', ...(cwd ? { cwd } : {}), ...(format ? { format } : {}) }
+  }
+  if (command === 'cache') {
+    const action = parsed.positionals[1] ?? 'status'
+    const target = parsed.positionals[2] ?? 'all'
+    if ((action !== 'status' && action !== 'clear') || (target !== 'index' && target !== 'git' && target !== 'all')) {
+      return { command: 'usage', error: 'Usage: critique-code cache [status | clear [index|git]]', topic: 'cache' }
+    }
+    return { command: 'cache', action, target, ...(format ? { format } : {}) }
+  }
+  if (command === 'connections') {
+    const { parseCritiqueCodeConnectionsCommand } = await load.connections()
+    const parsedConnections = parseCritiqueCodeConnectionsCommand({
+      positionals: parsed.positionals.slice(1),
+      team: stringFlag(parsed.values.team),
+      repository: stringFlag(parsed.values.repository),
+      destination: stringFlag(parsed.values.destination),
+      body: stringFlag(parsed.values.body),
+      previewHash: stringFlag(parsed.values['preview-hash']),
+      threadTs: stringFlag(parsed.values['thread-ts']),
+      channel: stringFlag(parsed.values.channel),
+      issueIdentifier: stringFlag(parsed.values.issue),
+      stateName: stringFlag(parsed.values.state),
+      yes: Boolean(parsed.values.yes),
+    })
+    return { command: 'connections', ...parsedConnections, yes: Boolean(parsed.values.yes), ...(cwd ? { cwd } : {}) }
   }
   if (command === 'skills') {
     return { command: 'skills', ...(cwd ? { cwd } : {}) }
@@ -383,20 +396,12 @@ function parseInvocation(argv: readonly string[]): ParsedInvocation {
     if (portRaw) {
       port = Number(portRaw)
       if (!Number.isInteger(port) || port < 0 || port > 65_535) {
-        return { command: 'usage', error: 'Port must be an integer from 0 to 65535. 0 means an ephemeral loopback port.' }
+        return { command: 'usage', error: 'Port must be an integer from 0 to 65535. 0 means an ephemeral loopback port.', topic: command }
       }
     }
-    let specialist_models: SpecialistModelIdentity[] | undefined
-    if (models) {
-      try {
-        specialist_models = parseCritiqueCodeModels(models)
-        if (specialist_models.length === 0) {
-          return { command: 'usage', error: 'Models must be a comma-separated provider:family:model_id or provider/model list, or a JSON array.' }
-        }
-      } catch {
-        return { command: 'usage', error: 'Models must be a comma-separated provider:family:model_id or provider/model list, or a JSON array.' }
-      }
-    }
+    const parsedModels = await parseModelsFlag(models)
+    if (parsedModels.error) return { command: 'usage', error: parsedModels.error, topic: command }
+    const specialist_models = parsedModels.models
     const portals: CritiqueCodePortalKind[] = []
     if (command === 'slack' || parsed.values.slack) portals.push('slack')
     if (command === 'telegram' || parsed.values.telegram) portals.push('telegram')
@@ -429,7 +434,14 @@ function parseInvocation(argv: readonly string[]): ParsedInvocation {
       start: command === 'keys' ? 'keys' : command === 'models' ? 'models' : command === 'login' ? 'login' : 'home',
     }
   }
-  return { command: 'usage', error: `Unknown command ${command}.` }
+  if (command && looksLikeWorkReference(parsed.positionals.join(' '))) {
+    return {
+      command: 'chat',
+      intent: parsed.positionals.join(' '),
+      ...(cwd ? { cwd } : {}),
+    }
+  }
+  return { command: 'usage', error: `Unknown command ${command}.`, ...(command ? { unknown: command } : {}) }
 }
 
 function stringFlag(value: string | boolean | (string | boolean)[] | undefined): string | undefined {
@@ -444,6 +456,19 @@ function interactiveCommand(argv: readonly string[]): boolean {
 function writeJson(io: CritiqueCodeProgramIo, value: unknown): void {
   if (io.stdin?.isTTY === true && !io.argv.includes('--json') && interactiveCommand(io.argv)) return
   io.stdout.write(`${JSON.stringify(value)}\n`)
+}
+
+function reportFormat(io: CritiqueCodeProgramIo, requested: CritiqueCodeReportFormat | undefined): CritiqueCodeReportFormat {
+  if (requested) return requested
+  if (io.argv.includes('--json')) return 'json'
+  return io.stdout.isTTY === true ? 'text' : 'json'
+}
+
+function reportColor(io: CritiqueCodeProgramIo): boolean {
+  const env = io.env ?? process.env
+  if (env.NO_COLOR || env.CRITIQUE_CODE_TUI_COLOR === '0') return false
+  if (env.FORCE_COLOR || env.CRITIQUE_CODE_TUI_COLOR === '1') return true
+  return io.stdout.isTTY === true
 }
 
 function exitFor(result: CritiqueCodeLocalReviewResult): number {
@@ -477,17 +502,40 @@ function exitForAuthor(result: CritiqueCodeLocalAuthorResult): number {
 
 /** Argv Interface for the CritiqueCode author agent CLI. */
 export async function runCritiqueCodeCli(io: CritiqueCodeProgramIo): Promise<number> {
-  const invocation = parseInvocation(io.argv)
+  const invocation = await parseInvocation(io.argv)
+  if (invocation.command === 'version') {
+    io.stdout.write(`${CRITIQUE_CODE_VERSION}\n`)
+    return CRITIQUE_CODE_EXIT.ok
+  }
   if (invocation.command === 'help') {
-    io.stderr.write(helpText)
+    const topic = invocation.topic === 'headless' ? 'author' : invocation.topic
+    const focused = topic ? critiqueCodeCommandHelp(topic, CRITIQUE_CODE_VERSION) : undefined
+    if (topic && !focused) {
+      io.stderr.write(formatCritiqueCodeUsageError(`No help for ${topic}.`, { unknown: topic }))
+      return CRITIQUE_CODE_EXIT.usage
+    }
+    io.stdout.write(focused ?? critiqueCodeHelpText(CRITIQUE_CODE_VERSION))
+    return CRITIQUE_CODE_EXIT.ok
+  }
+  if (invocation.command === 'completion') {
+    const script = invocation.shell ? critiqueCodeCompletionScript(invocation.shell) : undefined
+    if (!script) {
+      io.stderr.write(formatCritiqueCodeUsageError('completion needs a shell: bash, zsh, or fish.', { command: 'completion' }))
+      return CRITIQUE_CODE_EXIT.usage
+    }
+    io.stdout.write(script)
     return CRITIQUE_CODE_EXIT.ok
   }
   if (invocation.command === 'usage') {
-    io.stderr.write(`${invocation.error}\n${helpText}`)
+    io.stderr.write(formatCritiqueCodeUsageError(invocation.error, {
+      ...(invocation.topic ? { command: invocation.topic } : {}),
+      ...(invocation.unknown ? { unknown: invocation.unknown } : {}),
+    }))
     return CRITIQUE_CODE_EXIT.usage
   }
   try {
     if (invocation.command === 'headless') {
+      const { runHeadlessAuthorFromFiles } = await load.headless()
       const artifact = await runHeadlessAuthorFromFiles({
         task_path: invocation.task_path,
         result_path: invocation.result_path,
@@ -510,6 +558,7 @@ export async function runCritiqueCodeCli(io: CritiqueCodeProgramIo): Promise<num
         })
         return CRITIQUE_CODE_EXIT.usage
       }
+      const { createInteractiveSettingsUi, runCritiqueCodeSettingsSession } = await load.settings()
       const ui = await createInteractiveSettingsUi({
         stdin: io.stdin,
         stderr: io.stderr,
@@ -533,6 +582,7 @@ export async function runCritiqueCodeCli(io: CritiqueCodeProgramIo): Promise<num
       const env = io.env ?? process.env
       const remoteSurface = invocation.access === 'pair' || Boolean(invocation.site) || invocation.surface === 'remote'
       if (remoteSurface && !io.web) {
+        const { ensureCritiqueInferenceConnected } = await load.login()
         const deferLogin = !io.stdin?.isTTY
         try {
           const connected = await ensureCritiqueInferenceConnected({
@@ -550,7 +600,7 @@ export async function runCritiqueCodeCli(io: CritiqueCodeProgramIo): Promise<num
           return CRITIQUE_CODE_EXIT.kernel_required
         }
       }
-      const started = await (io.web ?? startCritiqueCodeWebServer)({
+      const started = await (io.web ?? (await load.web()).startCritiqueCodeWebServer)({
         cwd: invocation.cwd ?? io.cwd,
         env: io.env ?? process.env,
         stdout: io.stdout,
@@ -591,6 +641,8 @@ export async function runCritiqueCodeCli(io: CritiqueCodeProgramIo): Promise<num
       }
       await new Promise<void>((resolve) => {
         const stop = () => {
+          process.off('SIGINT', stop)
+          process.off('SIGTERM', stop)
           void server.close().finally(resolve)
         }
         process.once('SIGINT', stop)
@@ -600,8 +652,10 @@ export async function runCritiqueCodeCli(io: CritiqueCodeProgramIo): Promise<num
     }
     if (invocation.command === 'chat') {
       let inject: ((line: string) => boolean) | undefined
+      let interruptAuthor: (() => Promise<void>) | undefined
+      let steerAuthor: ((prompt: string) => Promise<boolean>) | undefined
       let surface: Awaited<ReturnType<typeof startCritiqueCodeWebServer>> | undefined
-      const result = await (io.chat ?? runLocalCritiqueCodeAuthor)({
+      const result = await (io.chat ?? (await load.author()).runLocalCritiqueCodeAuthor)({
         cwd: invocation.cwd ?? io.cwd,
         stdout: io.stdout,
         stderr: io.stderr,
@@ -615,14 +669,22 @@ export async function runCritiqueCodeCli(io: CritiqueCodeProgramIo): Promise<num
         ...(invocation.author_models ? { author_models: invocation.author_models } : {}),
         ...(invocation.store_root ? { store_root: invocation.store_root } : {}),
         ...(invocation.voice ? { voice_mode: true } : {}),
+        ...(invocation.fresh ? { fresh: true } : {}),
         bind_inject: (fn) => { inject = fn },
+        bind_interrupt: (abort) => { interruptAuthor = abort },
+        bind_steer: (steer) => { steerAuthor = steer },
+        // Fan the running TUI author out to any attached web/remote/portal surface.
+        on_kernel_event: (event) => { if (surface && 'bridge' in surface) surface.bridge?.emitKernelEvent(event) },
+        on_controller: (event) => { if (surface && 'bridge' in surface) surface.bridge?.emitController(event) },
+        on_note: (message) => { if (surface && 'bridge' in surface) surface.bridge?.emitNote(message) },
+        on_turn_state: (busy) => { if (surface && 'bridge' in surface) surface.bridge?.setTurnState(busy) },
         async on_surface(kind, options) {
           if (surface && 'url' in surface) {
             io.stderr.write(`Already attached at ${surface.url}\n`)
             return
           }
           const lan = kind === 'remote' && options?.lan === true
-          const started = await (io.web ?? startCritiqueCodeWebServer)({
+          const started = await (io.web ?? (await load.web()).startCritiqueCodeWebServer)({
             cwd: invocation.cwd ?? io.cwd,
             env: io.env ?? process.env,
             stdout: io.stdout,
@@ -634,7 +696,13 @@ export async function runCritiqueCodeCli(io: CritiqueCodeProgramIo): Promise<num
             ...(kind === 'telegram' ? { portals: ['telegram'] } : {}),
             ...(kind === 'remote' && !lan ? { site: true } : {}),
             ...(kind === 'site' ? { site: options?.offerCode ? { offerCode: options.offerCode } : true } : {}),
-            ...(inject ? { attach: { push: inject } } : {}),
+            ...(inject ? {
+              attach: {
+                push: inject,
+                interrupt: async () => { await interruptAuthor?.() },
+                steer: async (prompt) => Boolean(await steerAuthor?.(prompt)),
+              },
+            } : {}),
             ...(io.driver ? { driver: io.driver } : {}),
             ...(io.review ? { review: io.review } : {}),
             ...(invocation.store_root ? { store_root: invocation.store_root } : {}),
@@ -662,10 +730,29 @@ export async function runCritiqueCodeCli(io: CritiqueCodeProgramIo): Promise<num
       }
       return exitForAuthor(result)
     }
+    if (invocation.command === 'cache') {
+      const admin = await import('./critique-code-local-cache-admin.ts')
+      const json = reportFormat(io, invocation.format) === 'json'
+      if (invocation.action === 'clear') {
+        const cleared = await admin.clearLocalCache(invocation.target, io.env ?? process.env)
+        if (json) writeJson(io, { schema_version: 'critique.code-cli.v1', command: 'cache', action: 'clear', ...cleared })
+        else io.stdout.write(admin.formatLocalCacheClear(cleared))
+        return CRITIQUE_CODE_EXIT.ok
+      }
+      const status = await admin.localCacheStatus(io.env ?? process.env)
+      if (json) writeJson(io, { schema_version: 'critique.code-cli.v1', command: 'cache', action: 'status', ...status })
+      else io.stdout.write(admin.formatLocalCacheStatus(status))
+      return CRITIQUE_CODE_EXIT.ok
+    }
     if (invocation.command === 'capabilities') {
-      const discovered = await (io.capabilities ?? discoverLocalCritiqueCodeCapabilities)({
+      const discovered = await (io.capabilities ?? (await load.session()).discoverLocalCritiqueCodeCapabilities)({
         cwd: invocation.cwd ?? io.cwd,
       })
+      if (reportFormat(io, invocation.format) !== 'json') {
+        const { formatCritiqueCodeCapabilitiesText } = await load.report()
+        io.stdout.write(formatCritiqueCodeCapabilitiesText(discovered, { color: reportColor(io) }))
+        return CRITIQUE_CODE_EXIT.ok
+      }
       writeJson(io, {
         schema_version: 'critique.code-cli.v1',
         command: 'capabilities',
@@ -674,9 +761,73 @@ export async function runCritiqueCodeCli(io: CritiqueCodeProgramIo): Promise<num
       })
       return CRITIQUE_CODE_EXIT.ok
     }
+    if (invocation.command === 'connections') {
+      const {
+        callCritiqueCodeConnection, connectCritiqueCodeProvider, detectGithubRepositoryFullName,
+        executeActionForPreview, isConnectionWriteExecute, previewHashFromConnectionResult,
+      } = await load.connections()
+      const repository = invocation.repository ?? detectGithubRepositoryFullName(invocation.cwd ?? io.cwd)
+      if (invocation.action === 'connect') {
+        const result = await connectCritiqueCodeProvider({
+          provider: invocation.provider ?? 'linear',
+          ...(repository ? { repository } : {}),
+          env: io.env ?? process.env,
+          fetch: undefined,
+          note: (message) => io.stderr.write(`${message}\n`),
+        })
+        writeJson(io, { schema_version: 'critique.code-cli.v1', command: 'connections', ...result })
+        return CRITIQUE_CODE_EXIT.ok
+      }
+      const request = {
+        action: invocation.action,
+        ...(invocation.query ? { query: invocation.query } : {}),
+        ...(invocation.provider ? { provider: invocation.provider } : {}),
+        ...(invocation.team ? { team: invocation.team } : {}),
+        ...(repository ? { repository } : {}),
+        ...(invocation.destination ? { destination: invocation.destination } : {}),
+        ...(invocation.body ? { body: invocation.body } : {}),
+        ...(invocation.previewHash ? { previewHash: invocation.previewHash } : {}),
+        ...(invocation.threadTs ? { threadTs: invocation.threadTs } : {}),
+        ...(invocation.channel ? { channel: invocation.channel } : {}),
+        ...(invocation.issueIdentifier ? { issueIdentifier: invocation.issueIdentifier } : {}),
+        ...(invocation.stateName ? { stateName: invocation.stateName } : {}),
+        env: io.env ?? process.env,
+      }
+      if (isConnectionWriteExecute(invocation.action) && !invocation.yes) {
+        io.stderr.write('Pass --yes to execute a connection write. Preview first, then confirm.\n')
+        return CRITIQUE_CODE_EXIT.usage
+      }
+      const result = await (io.connections ?? callCritiqueCodeConnection)(request)
+      const executeAction = executeActionForPreview(invocation.action)
+      if (executeAction && invocation.yes) {
+        const previewHash = invocation.previewHash ?? previewHashFromConnectionResult(result)
+        if (!previewHash) {
+          io.stderr.write('Preview did not return a hash to execute.\n')
+          writeJson(io, { schema_version: 'critique.code-cli.v1', command: 'connections', ...result })
+          return CRITIQUE_CODE_EXIT.usage
+        }
+        const executed = await (io.connections ?? callCritiqueCodeConnection)({
+          ...request,
+          action: executeAction,
+          previewHash,
+          ...(typeof (result as { idempotencyKey?: string }).idempotencyKey === 'string'
+            ? { idempotencyKey: (result as { idempotencyKey: string }).idempotencyKey }
+            : {}),
+        })
+        writeJson(io, { schema_version: 'critique.code-cli.v1', command: 'connections', ...executed })
+        return CRITIQUE_CODE_EXIT.ok
+      }
+      if (executeAction) {
+        const previewHash = previewHashFromConnectionResult(result)
+        if (previewHash) io.stderr.write(`Preview hash ${previewHash}. Re-run with --yes --preview-hash ${previewHash} to execute.\n`)
+      }
+      writeJson(io, { schema_version: 'critique.code-cli.v1', command: 'connections', ...result })
+      return CRITIQUE_CODE_EXIT.ok
+    }
     if (invocation.command === 'skills') {
       const cwd = invocation.cwd ?? io.cwd
       const env = io.env ?? process.env
+      const { discoverCritiqueCodeSkills, formatCritiqueCodeSkillsList, importCritiqueCodeSkills } = await load.skills()
       if (invocation.import) {
         const result = await importCritiqueCodeSkills({ cwd, env })
         io.stderr.write(`Imported ${result.imported.length} skill(s) into ${result.home}/skills.\n`)
@@ -703,7 +854,7 @@ export async function runCritiqueCodeCli(io: CritiqueCodeProgramIo): Promise<num
       return CRITIQUE_CODE_EXIT.ok
     }
     if (invocation.command === 'repair') {
-      const result = await (io.repair ?? runLocalCritiqueCodeRepair)({
+      const result = await (io.repair ?? (await load.repair()).runLocalCritiqueCodeRepair)({
         cwd: invocation.cwd ?? io.cwd,
         review_run_id: invocation.review_run_id,
         env: io.env ?? process.env,
@@ -711,10 +862,19 @@ export async function runCritiqueCodeCli(io: CritiqueCodeProgramIo): Promise<num
         ...(invocation.store_root ? { store_root: invocation.store_root } : {}),
         ...(invocation.specialist_models ? { specialist_models: invocation.specialist_models } : {}),
       })
+      const repairFormat = reportFormat(io, invocation.format)
+      if (repairFormat !== 'json') {
+        const { formatCritiqueCodeRepairMarkdown, formatCritiqueCodeRepairText } = await load.report()
+        io.stdout.write(repairFormat === 'markdown'
+          ? formatCritiqueCodeRepairMarkdown(result as Parameters<typeof formatCritiqueCodeRepairMarkdown>[0])
+          : formatCritiqueCodeRepairText(result as Parameters<typeof formatCritiqueCodeRepairText>[0], { color: reportColor(io) }))
+        return exitForRepair(result)
+      }
       writeJson(io, { schema_version: 'critique.code-cli.v1', command: 'repair', ...result })
       return exitForRepair(result)
     }
     if (invocation.command === 'cli') {
+      const { formatCritiqueCliSidecarReport, runCritiqueCliSidecar } = await load.sidecar()
       const sidecar = await runCritiqueCliSidecar({
         cwd: invocation.cwd ?? io.cwd,
         env: io.env ?? process.env,
@@ -739,10 +899,11 @@ export async function runCritiqueCodeCli(io: CritiqueCodeProgramIo): Promise<num
       return CRITIQUE_CODE_EXIT.infrastructure_error
     }
     if (invocation.command !== 'review') {
-      io.stderr.write(`Unknown command.\n${helpText}`)
+      io.stderr.write(formatCritiqueCodeUsageError('Unknown command.'))
       return CRITIQUE_CODE_EXIT.usage
     }
-    const result = await (io.review ?? runLocalCritiqueCodeReview)({
+    const collectedGenerations: Array<import('./pi-session-harness.ts').PiProviderGeneration> = []
+    const result = await (io.review ?? (await load.session()).runLocalCritiqueCodeReview)({
       cwd: invocation.cwd ?? io.cwd,
       ...(invocation.base_ref ? { base_ref: invocation.base_ref } : {}),
       ...(invocation.intent ? { intent: invocation.intent } : {}),
@@ -750,15 +911,53 @@ export async function runCritiqueCodeCli(io: CritiqueCodeProgramIo): Promise<num
       ...(invocation.review_focus ? { review_focus: invocation.review_focus } : {}),
       ...(invocation.specialist_models ? { specialist_models: invocation.specialist_models } : {}),
       ...(invocation.store_root ? { store_root: invocation.store_root } : {}),
+      on_generation: (generation) => { collectedGenerations.push(generation) },
     })
-    writeJson(io, { schema_version: 'critique.code-cli.v1', command: 'review', ...result })
-    return exitFor(result)
+    const format = reportFormat(io, invocation.format)
+    if (format !== 'json') {
+      const {
+        formatCritiqueCodeReviewAgent,
+        formatCritiqueCodeReviewGitHub,
+        formatCritiqueCodeReviewMarkdown,
+        formatCritiqueCodeReviewSarif,
+        formatCritiqueCodeReviewText,
+      } = await load.report()
+      const filterOpts = invocation.only ? { only: invocation.only } : {}
+      const usageOpts = collectedGenerations.length > 0 ? { generations: collectedGenerations } : {}
+      io.stdout.write(format === 'markdown'
+        ? formatCritiqueCodeReviewMarkdown(result, { ...(invocation.fail_on ? { failOn: invocation.fail_on } : {}), ...filterOpts, ...usageOpts })
+        : format === 'sarif'
+          ? formatCritiqueCodeReviewSarif(result, { ...filterOpts, toolVersion: CRITIQUE_CODE_VERSION })
+          : format === 'github'
+            ? formatCritiqueCodeReviewGitHub(result, filterOpts)
+            : format === 'agent'
+              ? formatCritiqueCodeReviewAgent(result, filterOpts)
+              : formatCritiqueCodeReviewText(result, {
+                  color: reportColor(io),
+                  ...(io.stdout.columns ? { width: io.stdout.columns } : {}),
+                  ...(invocation.fail_on ? { failOn: invocation.fail_on } : {}),
+                  ...filterOpts,
+                  ...usageOpts,
+                }))
+    } else {
+      writeJson(io, { schema_version: 'critique.code-cli.v1', command: 'review', ...result })
+    }
+    const exit = exitFor(result)
+    if (exit === CRITIQUE_CODE_EXIT.ok && invocation.fail_on && result.kind === 'outcome') {
+      const { findingsAtOrAbove } = await load.report()
+      if (findingsAtOrAbove(result.outcome, invocation.fail_on).length > 0) return CRITIQUE_CODE_EXIT.findings
+    }
+    return exit
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    // writeJson is silent for interactive TTY sessions; a crash must still be visible.
+    io.stderr.write(`critique-code ${invocation.command} failed: ${message}\n`)
+    if ((io.env ?? process.env).CRITIQUE_CODE_DEBUG && error instanceof Error && error.stack) io.stderr.write(`${error.stack}\n`)
     writeJson(io, {
       schema_version: 'critique.code-cli.v1',
       command: invocation.command,
       status: 'infrastructure_error',
-      limitation: error instanceof Error ? error.message : String(error),
+      limitation: message,
     })
     return CRITIQUE_CODE_EXIT.infrastructure_error
   }

@@ -1,12 +1,13 @@
-import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { access, readFile, realpath } from 'node:fs/promises'
+import { access, mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { constants as fsConstants } from 'node:fs'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { delimiter, dirname, isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 
 import type { ToolProvenance } from '@critique/protocol'
 
+import { sharedCheckFileDigestCache } from './check-execution.ts'
 import type { RepositoryNativeToolset } from './repository-native-capabilities.ts'
 import type { InstalledCheckTool, StaticCheckToolset } from './static-check-capabilities.ts'
 
@@ -28,8 +29,127 @@ export type LocalCheckToolDiscovery = {
   unavailable: Array<{ capability: 'scan.secrets' | 'lint.shell'; reason: string }>
 }
 
-function digest(value: Buffer): `sha256:${string}` {
-  return `sha256:${createHash('sha256').update(value).digest('hex')}`
+type ToolProbe = { version?: string; binary_digest: `sha256:${string}` }
+
+// One probe per binary build per process: a chat session re-discovers tools on
+// every /review, and each probe forks the tool. Keyed by the file signature so
+// an upgraded binary is probed again.
+const probeCache = new Map<string, Promise<ToolProbe>>()
+
+// Digesting node/bun/go means reading 50-100 MB, and `--version` forks the
+// tool. Both are stable for an unchanged binary, so a stat signature is enough
+// to reuse a previous probe across processes.
+type DiskProbeEntry = { path: string; size: number; mtime_ms: number; probe: ToolProbe }
+type DiskCacheState = { entries: Map<string, DiskProbeEntry>; loaded: Promise<void>; writes: Promise<void> }
+const diskCaches = new Map<string, DiskCacheState>()
+
+function toolCachePath(env: NodeJS.ProcessEnv): string {
+  const home = env.CRITIQUE_CODE_HOME?.trim()
+  if (home && isAbsolute(home)) return join(home, 'tool-cache.json')
+  return join(tmpdir(), 'critique-code-tool-cache.json')
+}
+
+function diskEntryKey(executable: string, size: number, mtimeMs: number): string {
+  return `${executable}\u0001${size}\u0001${mtimeMs}`
+}
+
+function parseDiskEntry(value: unknown): DiskProbeEntry | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const record = value as Record<string, unknown>
+  if (typeof record.path !== 'string' || typeof record.size !== 'number' || typeof record.mtime_ms !== 'number') return undefined
+  if (typeof record.binary_digest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(record.binary_digest)) return undefined
+  if (record.version !== undefined && typeof record.version !== 'string') return undefined
+  return {
+    path: record.path,
+    size: record.size,
+    mtime_ms: record.mtime_ms,
+    probe: {
+      ...(typeof record.version === 'string' ? { version: record.version } : {}),
+      binary_digest: record.binary_digest as `sha256:${string}`,
+    },
+  }
+}
+
+function diskCache(cachePath: string): DiskCacheState {
+  const existing = diskCaches.get(cachePath)
+  if (existing) return existing
+  const entries = new Map<string, DiskProbeEntry>()
+  const state: DiskCacheState = { entries, writes: Promise.resolve(), loaded: Promise.resolve() }
+  state.loaded = (async () => {
+    try {
+      const parsed = JSON.parse(await readFile(cachePath, 'utf8')) as { schema_version?: unknown; entries?: unknown }
+      if (parsed?.schema_version !== 1 || !parsed.entries || typeof parsed.entries !== 'object') return
+      for (const value of Object.values(parsed.entries as Record<string, unknown>)) {
+        const entry = parseDiskEntry(value)
+        if (entry) entries.set(diskEntryKey(entry.path, entry.size, entry.mtime_ms), entry)
+      }
+    } catch {}
+  })()
+  diskCaches.set(cachePath, state)
+  return state
+}
+
+/** Best-effort atomic persist: discovery must never fail because the cache cannot be written. */
+function persistDiskCache(cachePath: string, state: DiskCacheState): void {
+  state.writes = state.writes.then(async () => {
+    const temporary = `${cachePath}.${process.pid}.${Date.now().toString(36)}.tmp`
+    try {
+      const entries: Record<string, unknown> = {}
+      for (const [key, entry] of state.entries) {
+        entries[key] = {
+          path: entry.path,
+          size: entry.size,
+          mtime_ms: entry.mtime_ms,
+          binary_digest: entry.probe.binary_digest,
+          ...(entry.probe.version ? { version: entry.probe.version } : {}),
+        }
+      }
+      await mkdir(dirname(cachePath), { recursive: true, mode: 0o700 })
+      await writeFile(temporary, `${JSON.stringify({ schema_version: 1, entries })}\n`, { mode: 0o600 })
+      await rename(temporary, cachePath)
+    } catch {
+      await rm(temporary, { force: true }).catch(() => undefined)
+    }
+  })
+}
+
+async function probeTool(executable: string, args: readonly string[], env: NodeJS.ProcessEnv): Promise<ToolProbe> {
+  const metadata = await stat(executable)
+  const key = [executable, args.join('\0'), metadata.size, metadata.mtimeMs, metadata.ctimeMs, metadata.ino].join('\u0001')
+  const cached = probeCache.get(key)
+  if (cached) return cached
+  const cachePath = toolCachePath(env)
+  const disk = diskCache(cachePath)
+  await disk.loaded
+  const statKey = diskEntryKey(executable, metadata.size, metadata.mtimeMs)
+  const known = disk.entries.get(statKey)
+  if (known && known.path === executable && known.size === metadata.size && known.mtime_ms === metadata.mtimeMs) {
+    const probe = Promise.resolve(known.probe)
+    probeCache.set(key, probe)
+    return probe
+  }
+  const probe = (async () => {
+    // Hash and version run concurrently; the hash is shared with the check
+    // runtime, which re-verifies the same binary before every execution.
+    const [binary_digest, output] = await Promise.all([
+      sharedCheckFileDigestCache.digest(executable),
+      execFileAsync(executable, [...args], {
+        timeout: 5_000,
+        env: { NODE_ENV: env.NODE_ENV ?? 'development', PATH: env.PATH ?? '/usr/bin:/bin' },
+        windowsHide: true,
+      }).catch((error: { stdout?: string; stderr?: string }) => ({ stdout: error.stdout ?? '', stderr: error.stderr ?? '' })),
+    ])
+    const version = versionFrom(String(output.stdout ?? ''), String(output.stderr ?? ''))
+    const value: ToolProbe = { ...(version ? { version } : {}), binary_digest }
+    disk.entries.set(statKey, { path: executable, size: metadata.size, mtime_ms: metadata.mtimeMs, probe: value })
+    while (disk.entries.size > 128) disk.entries.delete(disk.entries.keys().next().value!)
+    persistDiskCache(cachePath, disk)
+    return value
+  })()
+  probeCache.set(key, probe)
+  probe.catch(() => probeCache.delete(key))
+  while (probeCache.size > 64) probeCache.delete(probeCache.keys().next().value!)
+  return probe
 }
 
 function versionFrom(stdout: string, stderr: string): string | undefined {
@@ -41,8 +161,9 @@ async function existingExecutable(candidate: string): Promise<string | undefined
   try {
     await access(candidate, fsConstants.X_OK)
     const resolved = await realpath(candidate)
-    const contents = await readFile(resolved)
-    if (contents.length === 0) return undefined
+    // stat, not readFile: node/go/gitleaks binaries are 50-100 MB.
+    const metadata = await stat(resolved)
+    if (!metadata.isFile() || metadata.size === 0) return undefined
     return resolved
   } catch {
     return undefined
@@ -86,28 +207,13 @@ async function attestUserInstalled(input: {
   env: NodeJS.ProcessEnv
   missing_version: string
 }): Promise<InstalledCheckTool> {
-  const binary = await readFile(input.executable)
-  let stdout = ''
-  let stderr = ''
-  try {
-    const result = await execFileAsync(input.executable, [...input.version_args], {
-      timeout: 5_000,
-      env: { NODE_ENV: input.env.NODE_ENV ?? 'development', PATH: input.env.PATH ?? '/usr/bin:/bin' },
-      windowsHide: true,
-    })
-    stdout = result.stdout
-    stderr = result.stderr
-  } catch (error) {
-    const failure = error as { stdout?: string; stderr?: string }
-    stdout = failure.stdout ?? ''
-    stderr = failure.stderr ?? ''
-  }
-  const version = versionFrom(stdout, stderr)
+  const probe = await probeTool(input.executable, input.version_args, input.env)
+  const version = probe.version
   if (!version) throw new Error(input.missing_version)
   const provenance: ToolProvenance = {
     tool_id: input.tool_id,
     version,
-    binary_digest: digest(binary),
+    binary_digest: probe.binary_digest,
     source: 'user_installed',
     license_class: 'permissive',
   }
@@ -144,20 +250,15 @@ async function attestPathTool(
   const executable = await findOnPath(name, env)
   if (!executable) return undefined
   try {
-    const binary = await readFile(executable)
-    const result = await execFileAsync(executable, [...args], {
-      timeout: 5_000,
-      env: { NODE_ENV: env.NODE_ENV ?? 'development', PATH: env.PATH ?? '/usr/bin:/bin' },
-      windowsHide: true,
-    }).catch((error: { stdout?: string; stderr?: string }) => error)
-    const version = versionFrom(result.stdout ?? '', result.stderr ?? '')
-    if (!version || binary.length === 0) return undefined
+    const probe = await probeTool(executable, args, env)
+    const version = probe.version
+    if (!version) return undefined
     return {
       executable,
       provenance: {
         tool_id: name,
         version,
-        binary_digest: digest(binary),
+        binary_digest: probe.binary_digest,
         source: 'user_installed',
         license_class: 'permissive',
       },

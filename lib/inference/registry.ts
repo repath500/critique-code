@@ -1,168 +1,4 @@
 import {
-  estimateNemotronCredits,
-  estimateNemotronUsageUsd,
-  getNemotronCritiqueInputUsdPerMtok,
-  getNemotronCritiqueOutputUsdPerMtok,
-  isNemotronPublicModelId,
-  NEMOTRON_DISPLAY_NAME,
-  NEMOTRON_MARKET_INPUT_USD_PER_MTOK,
-  NEMOTRON_MARKET_OUTPUT_USD_PER_MTOK,
-  NEMOTRON_PUBLIC_MODEL_ID,
-  NEMOTRON_UPSTREAM_OPENROUTER_MODEL_ID,
-} from './nemotron.ts'
-import {
-  DEEPSEEK_V4_FLASH_DISPLAY_NAME,
-  DEEPSEEK_V4_FLASH_MARKET_INPUT_USD_PER_MTOK,
-  DEEPSEEK_V4_FLASH_MARKET_OUTPUT_USD_PER_MTOK,
-  DEEPSEEK_V4_FLASH_PUBLIC_MODEL_ID,
-  DEEPSEEK_V4_FLASH_TRAINING_OPT_IN_MULTIPLIER,
-  DEEPSEEK_V4_FLASH_UPSTREAM_OPENROUTER_MODEL_ID,
-  getDeepSeekV4FlashInputUsdPerMtok,
-  getDeepSeekV4FlashOutputUsdPerMtok,
-  isDeepSeekV4FlashPublicModelId,
-} from './deepseek-inference.ts'
-import {
-  DEEPSEEK_V41_FLASH_DISPLAY_NAME,
-  DEEPSEEK_V41_FLASH_MARKET_INPUT_USD_PER_MTOK,
-  DEEPSEEK_V41_FLASH_MARKET_OUTPUT_USD_PER_MTOK,
-  DEEPSEEK_V41_FLASH_PUBLIC_MODEL_ID,
-  DEEPSEEK_V41_FLASH_UPSTREAM_OPENROUTER_MODEL_ID,
-  getDeepSeekV41FlashInputUsdPerMtok,
-  getDeepSeekV41FlashOutputUsdPerMtok,
-  isDeepSeekV41FlashPublicModelId,
-} from './deepseek-v41-flash.ts'
-import {
-  getHy3CritiqueInputUsdPerMtok,
-  getHy3CritiqueOutputUsdPerMtok,
-  HY3_DISPLAY_NAME,
-  HY3_MARKET_INPUT_USD_PER_MTOK,
-  HY3_MARKET_OUTPUT_USD_PER_MTOK,
-  HY3_PUBLIC_MODEL_ID,
-  HY3_UPSTREAM_OPENROUTER_MODEL_ID,
-  isHy3PublicModelId,
-  resolveHy3UpstreamModelId,
-} from './hy3.ts'
-import {
-  getKimiK26InputUsdPerMtok,
-  getKimiK26OutputUsdPerMtok,
-  isKimiK26PublicModelId,
-  KIMI_K26_DISPLAY_NAME,
-  KIMI_K26_MARKET_INPUT_USD_PER_MTOK,
-  KIMI_K26_MARKET_OUTPUT_USD_PER_MTOK,
-  KIMI_K26_PUBLIC_MODEL_ID,
-  KIMI_K26_UPSTREAM_OPENROUTER_MODEL_ID,
-} from './kimi-k26.ts'
-import {
-  getKimiK27CodeInputUsdPerMtok,
-  getKimiK27CodeOutputUsdPerMtok,
-  isKimiK27CodePublicModelId,
-  KIMI_K27_CODE_DISPLAY_NAME,
-  KIMI_K27_CODE_MARKET_INPUT_USD_PER_MTOK,
-  KIMI_K27_CODE_MARKET_OUTPUT_USD_PER_MTOK,
-  KIMI_K27_CODE_PUBLIC_MODEL_ID,
-  KIMI_K27_CODE_UPSTREAM_OPENROUTER_MODEL_ID,
-} from './kimi-k27-code.ts'
-import {
-  getGlm51InputUsdPerMtok,
-  getGlm51OutputUsdPerMtok,
-  GLM_51_DISPLAY_NAME,
-  GLM_51_MARKET_INPUT_USD_PER_MTOK,
-  GLM_51_MARKET_OUTPUT_USD_PER_MTOK,
-  GLM_51_PUBLIC_MODEL_ID,
-  GLM_51_UPSTREAM_OPENROUTER_MODEL_ID,
-  isGlm51PublicModelId,
-} from './glm-51.ts'
-import {
-  getTrinityLargeThinkingInputUsdPerMtok,
-  getTrinityLargeThinkingOutputUsdPerMtok,
-  isTrinityLargeThinkingPublicModelId,
-  TRINITY_LARGE_THINKING_DISPLAY_NAME,
-  TRINITY_LARGE_THINKING_MARKET_INPUT_USD_PER_MTOK,
-  TRINITY_LARGE_THINKING_MARKET_OUTPUT_USD_PER_MTOK,
-  TRINITY_LARGE_THINKING_PUBLIC_MODEL_ID,
-  TRINITY_LARGE_THINKING_UPSTREAM_OPENROUTER_MODEL_ID,
-} from './trinity-large-thinking.ts'
-import {
-  getQwen37FlashInputUsdPerMtok,
-  getQwen37FlashOutputUsdPerMtok,
-  isQwen37FlashPublicModelId,
-  QWEN_37_FLASH_DISPLAY_NAME,
-  QWEN_37_FLASH_MARKET_INPUT_USD_PER_MTOK,
-  QWEN_37_FLASH_MARKET_OUTPUT_USD_PER_MTOK,
-  QWEN_37_FLASH_PUBLIC_MODEL_ID,
-  QWEN_37_FLASH_UPSTREAM_OPENROUTER_MODEL_ID,
-} from './qwen-37-flash.ts'
-import {
-  getMinimaxM3InputUsdPerMtok,
-  getMinimaxM3OutputUsdPerMtok,
-  isMinimaxM3PublicModelId,
-  MINIMAX_M3_DISPLAY_NAME,
-  MINIMAX_M3_MARKET_INPUT_USD_PER_MTOK,
-  MINIMAX_M3_MARKET_OUTPUT_USD_PER_MTOK,
-  MINIMAX_M3_PUBLIC_MODEL_ID,
-  MINIMAX_M3_UPSTREAM_OPENROUTER_MODEL_ID,
-} from './minimax-m3.ts'
-import {
-  getKatCoderProInputUsdPerMtok,
-  getKatCoderProOutputUsdPerMtok,
-  isKatCoderProPublicModelId,
-  KAT_CODER_PRO_DISPLAY_NAME,
-  KAT_CODER_PRO_MARKET_INPUT_USD_PER_MTOK,
-  KAT_CODER_PRO_MARKET_OUTPUT_USD_PER_MTOK,
-  KAT_CODER_PRO_PUBLIC_MODEL_ID,
-  KAT_CODER_PRO_UPSTREAM_OPENROUTER_MODEL_ID,
-} from './kat-coder-pro.ts'
-import {
-  getLing30FlashInputUsdPerMtok,
-  getLing30FlashOutputUsdPerMtok,
-  isLing30FlashPublicModelId,
-  LING_30_FLASH_DISPLAY_NAME,
-  LING_30_FLASH_MARKET_INPUT_USD_PER_MTOK,
-  LING_30_FLASH_MARKET_OUTPUT_USD_PER_MTOK,
-  LING_30_FLASH_PUBLIC_MODEL_ID,
-  LING_30_FLASH_UPSTREAM_OPENROUTER_MODEL_ID,
-} from './ling-30-flash.ts'
-import {
-  getSeed20CodeInputUsdPerMtok,
-  getSeed20CodeOutputUsdPerMtok,
-  isSeed20CodePublicModelId,
-  SEED_20_CODE_DISPLAY_NAME,
-  SEED_20_CODE_MARKET_INPUT_USD_PER_MTOK,
-  SEED_20_CODE_MARKET_OUTPUT_USD_PER_MTOK,
-  SEED_20_CODE_PUBLIC_MODEL_ID,
-  SEED_20_CODE_UPSTREAM_OPENROUTER_MODEL_ID,
-} from './seed-20-code.ts'
-import {
-  getQwen3824tInputUsdPerMtok,
-  getQwen3824tOutputUsdPerMtok,
-  isQwen3824tPublicModelId,
-  QWEN_38_24T_DISPLAY_NAME,
-  QWEN_38_24T_MARKET_INPUT_USD_PER_MTOK,
-  QWEN_38_24T_MARKET_OUTPUT_USD_PER_MTOK,
-  QWEN_38_24T_PUBLIC_MODEL_ID,
-  QWEN_38_24T_UPSTREAM_OPENROUTER_MODEL_ID,
-} from './qwen-38-24t.ts'
-import {
-  getMuseGlimmer30bInputUsdPerMtok,
-  getMuseGlimmer30bOutputUsdPerMtok,
-  isMuseGlimmer30bPublicModelId,
-  MUSE_GLIMMER_30B_DISPLAY_NAME,
-  MUSE_GLIMMER_30B_MARKET_INPUT_USD_PER_MTOK,
-  MUSE_GLIMMER_30B_MARKET_OUTPUT_USD_PER_MTOK,
-  MUSE_GLIMMER_30B_PUBLIC_MODEL_ID,
-  MUSE_GLIMMER_30B_UPSTREAM_OPENROUTER_MODEL_ID,
-} from './muse-glimmer-30b.ts'
-import {
-  getMuseSpark12InputUsdPerMtok,
-  getMuseSpark12OutputUsdPerMtok,
-  isMuseSpark12PublicModelId,
-  MUSE_SPARK_12_DISPLAY_NAME,
-  MUSE_SPARK_12_MARKET_INPUT_USD_PER_MTOK,
-  MUSE_SPARK_12_MARKET_OUTPUT_USD_PER_MTOK,
-  MUSE_SPARK_12_PUBLIC_MODEL_ID,
-  MUSE_SPARK_12_UPSTREAM_OPENROUTER_MODEL_ID,
-} from './muse-spark-12.ts'
-import {
   getQwen3827bInputUsdPerMtok,
   getQwen3827bOutputUsdPerMtok,
   isQwen3827bPublicModelId,
@@ -173,18 +9,10 @@ import {
   QWEN_38_27B_UPSTREAM_OPENROUTER_MODEL_ID,
 } from './qwen-38-27b.ts'
 import {
-  getLagunaS21InputUsdPerMtok,
-  getLagunaS21OutputUsdPerMtok,
-  isLagunaS21PublicModelId,
-  LAGUNA_S_21_DISPLAY_NAME,
-  LAGUNA_S_21_MARKET_INPUT_USD_PER_MTOK,
-  LAGUNA_S_21_MARKET_OUTPUT_USD_PER_MTOK,
-  LAGUNA_S_21_PUBLIC_MODEL_ID,
-  LAGUNA_S_21_UPSTREAM_OPENROUTER_MODEL_ID,
-} from './laguna-s-21.ts'
-import {
   getGrok46InputUsdPerMtok,
   getGrok46OutputUsdPerMtok,
+  getGrok46TieredInputUsdPerMtok,
+  getGrok46TieredOutputUsdPerMtok,
   isGrok46PublicModelId,
   GROK_46_DISPLAY_NAME,
   GROK_46_MARKET_INPUT_USD_PER_MTOK,
@@ -215,6 +43,8 @@ import {
 import {
   getFuguUltraInputUsdPerMtok,
   getFuguUltraOutputUsdPerMtok,
+  getFuguUltraTieredInputUsdPerMtok,
+  getFuguUltraTieredOutputUsdPerMtok,
   isFuguUltraPublicModelId,
   FUGU_ULTRA_DISPLAY_NAME,
   FUGU_ULTRA_MARKET_INPUT_USD_PER_MTOK,
@@ -222,11 +52,332 @@ import {
   FUGU_ULTRA_PUBLIC_MODEL_ID,
   FUGU_ULTRA_UPSTREAM_OPENROUTER_MODEL_ID,
 } from './fugu-ultra.ts'
+import {
+  getStep5InputUsdPerMtok,
+  getStep5OutputUsdPerMtok,
+  isStep5PublicModelId,
+  STEP_5_DISPLAY_NAME,
+  STEP_5_MARKET_INPUT_USD_PER_MTOK,
+  STEP_5_MARKET_OUTPUT_USD_PER_MTOK,
+  STEP_5_PUBLIC_MODEL_ID,
+  STEP_5_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './step-5.ts'
+import {
+  getQwen4MaxInputUsdPerMtok,
+  getQwen4MaxOutputUsdPerMtok,
+  isQwen4MaxPublicModelId,
+  QWEN4_MAX_DISPLAY_NAME,
+  QWEN4_MAX_MARKET_INPUT_USD_PER_MTOK,
+  QWEN4_MAX_MARKET_OUTPUT_USD_PER_MTOK,
+  QWEN4_MAX_PUBLIC_MODEL_ID,
+  QWEN4_MAX_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './qwen4-max.ts'
+import {
+  getMimoV26ProInputUsdPerMtok,
+  getMimoV26ProOutputUsdPerMtok,
+  isMimoV26ProPublicModelId,
+  MIMO_V26_PRO_DISPLAY_NAME,
+  MIMO_V26_PRO_MARKET_INPUT_USD_PER_MTOK,
+  MIMO_V26_PRO_MARKET_OUTPUT_USD_PER_MTOK,
+  MIMO_V26_PRO_PUBLIC_MODEL_ID,
+  MIMO_V26_PRO_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './mimo-v26-pro.ts'
+import {
+  getMuseEmberInputUsdPerMtok,
+  getMuseEmberOutputUsdPerMtok,
+  isMuseEmberPublicModelId,
+  MUSE_EMBER_DISPLAY_NAME,
+  MUSE_EMBER_MARKET_INPUT_USD_PER_MTOK,
+  MUSE_EMBER_MARKET_OUTPUT_USD_PER_MTOK,
+  MUSE_EMBER_PUBLIC_MODEL_ID,
+  MUSE_EMBER_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './muse-ember.ts'
+import {
+  getHy4FlashInputUsdPerMtok,
+  getHy4FlashOutputUsdPerMtok,
+  isHy4FlashPublicModelId,
+  HY4_FLASH_DISPLAY_NAME,
+  HY4_FLASH_MARKET_INPUT_USD_PER_MTOK,
+  HY4_FLASH_MARKET_OUTPUT_USD_PER_MTOK,
+  HY4_FLASH_PUBLIC_MODEL_ID,
+  HY4_FLASH_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './hy4-flash.ts'
+import {
+  getMistral5FlashInputUsdPerMtok,
+  getMistral5FlashOutputUsdPerMtok,
+  isMistral5FlashPublicModelId,
+  MISTRAL_5_FLASH_DISPLAY_NAME,
+  MISTRAL_5_FLASH_MARKET_INPUT_USD_PER_MTOK,
+  MISTRAL_5_FLASH_MARKET_OUTPUT_USD_PER_MTOK,
+  MISTRAL_5_FLASH_PUBLIC_MODEL_ID,
+  MISTRAL_5_FLASH_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './mistral-5-flash.ts'
+import {
+  getMistral5NanoInputUsdPerMtok,
+  getMistral5NanoOutputUsdPerMtok,
+  isMistral5NanoPublicModelId,
+  MISTRAL_5_NANO_DISPLAY_NAME,
+  MISTRAL_5_NANO_MARKET_INPUT_USD_PER_MTOK,
+  MISTRAL_5_NANO_MARKET_OUTPUT_USD_PER_MTOK,
+  MISTRAL_5_NANO_PUBLIC_MODEL_ID,
+  MISTRAL_5_NANO_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './mistral-5-nano.ts'
+import {
+  getAmazonErgoInputUsdPerMtok,
+  getAmazonErgoOutputUsdPerMtok,
+  isAmazonErgoPublicModelId,
+  AMAZON_ERGO_DISPLAY_NAME,
+  AMAZON_ERGO_MARKET_INPUT_USD_PER_MTOK,
+  AMAZON_ERGO_MARKET_OUTPUT_USD_PER_MTOK,
+  AMAZON_ERGO_PUBLIC_MODEL_ID,
+  AMAZON_ERGO_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './amazon-ergo.ts'
+import {
+  getGemini4NeonInputUsdPerMtok,
+  getGemini4NeonOutputUsdPerMtok,
+  isGemini4NeonPublicModelId,
+  GEMINI_4_NEON_DISPLAY_NAME,
+  GEMINI_4_NEON_MARKET_INPUT_USD_PER_MTOK,
+  GEMINI_4_NEON_MARKET_OUTPUT_USD_PER_MTOK,
+  GEMINI_4_NEON_PUBLIC_MODEL_ID,
+  GEMINI_4_NEON_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './gemini-4-neon.ts'
+import {
+  getGeminiHeliumInputUsdPerMtok,
+  getGeminiHeliumOutputUsdPerMtok,
+  isGeminiHeliumPublicModelId,
+  GEMINI_HELIUM_DISPLAY_NAME,
+  GEMINI_HELIUM_MARKET_INPUT_USD_PER_MTOK,
+  GEMINI_HELIUM_MARKET_OUTPUT_USD_PER_MTOK,
+  GEMINI_HELIUM_PUBLIC_MODEL_ID,
+  GEMINI_HELIUM_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './gemini-helium.ts'
+import {
+  getMuseEmber11InputUsdPerMtok,
+  getMuseEmber11OutputUsdPerMtok,
+  isMuseEmber11PublicModelId,
+  MUSE_EMBER_11_DISPLAY_NAME,
+  MUSE_EMBER_11_MARKET_INPUT_USD_PER_MTOK,
+  MUSE_EMBER_11_MARKET_OUTPUT_USD_PER_MTOK,
+  MUSE_EMBER_11_PUBLIC_MODEL_ID,
+  MUSE_EMBER_11_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './muse-ember-11.ts'
+import {
+  getLing32AirInputUsdPerMtok,
+  getLing32AirOutputUsdPerMtok,
+  isLing32AirPublicModelId,
+  LING_32_AIR_DISPLAY_NAME,
+  LING_32_AIR_MARKET_INPUT_USD_PER_MTOK,
+  LING_32_AIR_MARKET_OUTPUT_USD_PER_MTOK,
+  LING_32_AIR_PUBLIC_MODEL_ID,
+  LING_32_AIR_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './ling-32-air.ts'
+import {
+  getMimoV26FlashInputUsdPerMtok,
+  getMimoV26FlashOutputUsdPerMtok,
+  isMimoV26FlashPublicModelId,
+  MIMO_V26_FLASH_DISPLAY_NAME,
+  MIMO_V26_FLASH_MARKET_INPUT_USD_PER_MTOK,
+  MIMO_V26_FLASH_MARKET_OUTPUT_USD_PER_MTOK,
+  MIMO_V26_FLASH_PUBLIC_MODEL_ID,
+  MIMO_V26_FLASH_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './mimo-v26-flash.ts'
+import {
+  getMuseSparkOpenInputUsdPerMtok,
+  getMuseSparkOpenOutputUsdPerMtok,
+  isMuseSparkOpenPublicModelId,
+  MUSE_SPARK_OPEN_DISPLAY_NAME,
+  MUSE_SPARK_OPEN_MARKET_INPUT_USD_PER_MTOK,
+  MUSE_SPARK_OPEN_MARKET_OUTPUT_USD_PER_MTOK,
+  MUSE_SPARK_OPEN_PUBLIC_MODEL_ID,
+  MUSE_SPARK_OPEN_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './muse-spark-open.ts'
+import {
+  getClaudeHaiku55InputUsdPerMtok,
+  getClaudeHaiku55OutputUsdPerMtok,
+  getClaudeHaiku55TieredInputUsdPerMtok,
+  getClaudeHaiku55TieredOutputUsdPerMtok,
+  isClaudeHaiku55PublicModelId,
+  CLAUDE_HAIKU_55_DISPLAY_NAME,
+  CLAUDE_HAIKU_55_MARKET_INPUT_USD_PER_MTOK,
+  CLAUDE_HAIKU_55_MARKET_OUTPUT_USD_PER_MTOK,
+  CLAUDE_HAIKU_55_PUBLIC_MODEL_ID,
+  CLAUDE_HAIKU_55_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './claude-haiku-55.ts'
+import {
+  getGpt61TerraInputUsdPerMtok,
+  getGpt61TerraOutputUsdPerMtok,
+  getGpt61TerraTieredInputUsdPerMtok,
+  getGpt61TerraTieredOutputUsdPerMtok,
+  isGpt61TerraPublicModelId,
+  GPT_61_TERRA_DISPLAY_NAME,
+  GPT_61_TERRA_MARKET_INPUT_USD_PER_MTOK,
+  GPT_61_TERRA_MARKET_OUTPUT_USD_PER_MTOK,
+  GPT_61_TERRA_PUBLIC_MODEL_ID,
+  GPT_61_TERRA_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './gpt-61-terra.ts'
+import {
+  getClaudeSonnet55InputUsdPerMtok,
+  getClaudeSonnet55OutputUsdPerMtok,
+  isClaudeSonnet55PublicModelId,
+  CLAUDE_SONNET_55_DISPLAY_NAME,
+  CLAUDE_SONNET_55_MARKET_INPUT_USD_PER_MTOK,
+  CLAUDE_SONNET_55_MARKET_OUTPUT_USD_PER_MTOK,
+  CLAUDE_SONNET_55_PUBLIC_MODEL_ID,
+  CLAUDE_SONNET_55_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './claude-sonnet-55.ts'
+import {
+  getClaudeOpus55InputUsdPerMtok,
+  getClaudeOpus55OutputUsdPerMtok,
+  isClaudeOpus55PublicModelId,
+  CLAUDE_OPUS_55_DISPLAY_NAME,
+  CLAUDE_OPUS_55_MARKET_INPUT_USD_PER_MTOK,
+  CLAUDE_OPUS_55_MARKET_OUTPUT_USD_PER_MTOK,
+  CLAUDE_OPUS_55_PUBLIC_MODEL_ID,
+  CLAUDE_OPUS_55_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './claude-opus-55.ts'
+import {
+  getGpt62SolInputUsdPerMtok,
+  getGpt62SolOutputUsdPerMtok,
+  getGpt62SolTieredInputUsdPerMtok,
+  getGpt62SolTieredOutputUsdPerMtok,
+  isGpt62SolPublicModelId,
+  GPT_62_SOL_DISPLAY_NAME,
+  GPT_62_SOL_MARKET_INPUT_USD_PER_MTOK,
+  GPT_62_SOL_MARKET_OUTPUT_USD_PER_MTOK,
+  GPT_62_SOL_PUBLIC_MODEL_ID,
+  GPT_62_SOL_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './gpt-62-sol.ts'
+import {
+  getGpt63AstraInputUsdPerMtok,
+  getGpt63AstraOutputUsdPerMtok,
+  getGpt63AstraTieredInputUsdPerMtok,
+  getGpt63AstraTieredOutputUsdPerMtok,
+  isGpt63AstraPublicModelId,
+  GPT_63_ASTRA_DISPLAY_NAME,
+  GPT_63_ASTRA_MARKET_INPUT_USD_PER_MTOK,
+  GPT_63_ASTRA_MARKET_OUTPUT_USD_PER_MTOK,
+  GPT_63_ASTRA_PUBLIC_MODEL_ID,
+  GPT_63_ASTRA_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './gpt-63-astra.ts'
+import {
+  getGlm53FlashXInputUsdPerMtok,
+  getGlm53FlashXOutputUsdPerMtok,
+  isGlm53FlashXPublicModelId,
+  GLM_53_FLASHX_DISPLAY_NAME,
+  GLM_53_FLASHX_MARKET_INPUT_USD_PER_MTOK,
+  GLM_53_FLASHX_MARKET_OUTPUT_USD_PER_MTOK,
+  GLM_53_FLASHX_PUBLIC_MODEL_ID,
+  GLM_53_FLASHX_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './glm-53-flashx.ts'
+import {
+  getMinimaxM31FlashInputUsdPerMtok,
+  getMinimaxM31FlashOutputUsdPerMtok,
+  isMinimaxM31FlashPublicModelId,
+  MINIMAX_M31_FLASH_DISPLAY_NAME,
+  MINIMAX_M31_FLASH_MARKET_INPUT_USD_PER_MTOK,
+  MINIMAX_M31_FLASH_MARKET_OUTPUT_USD_PER_MTOK,
+  MINIMAX_M31_FLASH_PUBLIC_MODEL_ID,
+  MINIMAX_M31_FLASH_UPSTREAM_OPENROUTER_MODEL_ID,
+} from './minimax-m31-flash.ts'
 import { INFERENCE_CREDIT_USD_VALUE } from './nemotron.ts'
 import { getRuntimeModelById, normalizeRuntimeModelId, RUNTIME_MODELS } from '../models/catalog.ts'
 import { getFrontierRateCard } from './frontier-rate-cards.ts'
 import { toOpenRouterRequestModelId } from '../models/openrouter-routing.ts'
 import { CODING_AUTO_OFFERS, isCodingAutoModelId, resolveCodingAutoPublicId } from './coding-router.ts'
+import {
+  DEEPSEEK_V4_FLASH_DISPLAY_NAME,
+  DEEPSEEK_V4_FLASH_MARKET_INPUT_USD_PER_MTOK,
+  DEEPSEEK_V4_FLASH_MARKET_OUTPUT_USD_PER_MTOK,
+  DEEPSEEK_V4_FLASH_PUBLIC_MODEL_ID,
+  DEEPSEEK_V4_FLASH_TRAINING_OPT_IN_MULTIPLIER,
+  DEEPSEEK_V4_FLASH_UPSTREAM_OPENROUTER_MODEL_ID,
+  getDeepSeekV4FlashInputUsdPerMtok,
+  getDeepSeekV4FlashOutputUsdPerMtok,
+  isDeepSeekV4FlashPublicModelId,
+} from './deepseek-inference.ts'
+import {
+  DEEPSEEK_V41_FLASH_DISPLAY_NAME,
+  DEEPSEEK_V41_FLASH_MARKET_INPUT_USD_PER_MTOK,
+  DEEPSEEK_V41_FLASH_MARKET_OUTPUT_USD_PER_MTOK,
+  DEEPSEEK_V41_FLASH_PUBLIC_MODEL_ID,
+  DEEPSEEK_V41_FLASH_UPSTREAM_OPENROUTER_MODEL_ID,
+  getDeepSeekV41FlashInputUsdPerMtok,
+  getDeepSeekV41FlashOutputUsdPerMtok,
+  isDeepSeekV41FlashPublicModelId,
+} from './deepseek-v41-flash.ts'
+import {
+  GLM_51_DISPLAY_NAME,
+  GLM_51_MARKET_INPUT_USD_PER_MTOK,
+  GLM_51_MARKET_OUTPUT_USD_PER_MTOK,
+  GLM_51_PUBLIC_MODEL_ID,
+  GLM_51_UPSTREAM_OPENROUTER_MODEL_ID,
+  getGlm51InputUsdPerMtok,
+  getGlm51OutputUsdPerMtok,
+  isGlm51PublicModelId,
+} from './glm-51.ts'
+import {
+  HY3_DISPLAY_NAME,
+  HY3_MARKET_INPUT_USD_PER_MTOK,
+  HY3_MARKET_OUTPUT_USD_PER_MTOK,
+  HY3_PUBLIC_MODEL_ID,
+  HY3_UPSTREAM_OPENROUTER_MODEL_ID,
+  getHy3CritiqueInputUsdPerMtok,
+  getHy3CritiqueOutputUsdPerMtok,
+  isHy3PublicModelId,
+} from './hy3.ts'
+import {
+  KIMI_K27_CODE_DISPLAY_NAME,
+  KIMI_K27_CODE_MARKET_INPUT_USD_PER_MTOK,
+  KIMI_K27_CODE_MARKET_OUTPUT_USD_PER_MTOK,
+  KIMI_K27_CODE_PUBLIC_MODEL_ID,
+  KIMI_K27_CODE_UPSTREAM_OPENROUTER_MODEL_ID,
+  getKimiK27CodeInputUsdPerMtok,
+  getKimiK27CodeOutputUsdPerMtok,
+  isKimiK27CodePublicModelId,
+} from './kimi-k27-code.ts'
+import {
+  LING_30_FLASH_DISPLAY_NAME,
+  LING_30_FLASH_MARKET_INPUT_USD_PER_MTOK,
+  LING_30_FLASH_MARKET_OUTPUT_USD_PER_MTOK,
+  LING_30_FLASH_PUBLIC_MODEL_ID,
+  LING_30_FLASH_UPSTREAM_OPENROUTER_MODEL_ID,
+  getLing30FlashInputUsdPerMtok,
+  getLing30FlashOutputUsdPerMtok,
+  isLing30FlashPublicModelId,
+} from './ling-30-flash.ts'
+import {
+  MINIMAX_M3_DISPLAY_NAME,
+  MINIMAX_M3_MARKET_INPUT_USD_PER_MTOK,
+  MINIMAX_M3_MARKET_OUTPUT_USD_PER_MTOK,
+  MINIMAX_M3_PUBLIC_MODEL_ID,
+  MINIMAX_M3_UPSTREAM_OPENROUTER_MODEL_ID,
+  getMinimaxM3InputUsdPerMtok,
+  getMinimaxM3OutputUsdPerMtok,
+  isMinimaxM3PublicModelId,
+} from './minimax-m3.ts'
+import {
+  NEMOTRON_DISPLAY_NAME,
+  NEMOTRON_MARKET_INPUT_USD_PER_MTOK,
+  NEMOTRON_MARKET_OUTPUT_USD_PER_MTOK,
+  NEMOTRON_PUBLIC_MODEL_ID,
+  NEMOTRON_UPSTREAM_OPENROUTER_MODEL_ID,
+  estimateNemotronCredits,
+  estimateNemotronUsageUsd,
+  getNemotronCritiqueInputUsdPerMtok,
+  getNemotronCritiqueOutputUsdPerMtok,
+  isNemotronPublicModelId,
+} from './nemotron.ts'
+import {
+  SEED_20_CODE_DISPLAY_NAME,
+  SEED_20_CODE_MARKET_INPUT_USD_PER_MTOK,
+  SEED_20_CODE_MARKET_OUTPUT_USD_PER_MTOK,
+  SEED_20_CODE_PUBLIC_MODEL_ID,
+  SEED_20_CODE_UPSTREAM_OPENROUTER_MODEL_ID,
+  getSeed20CodeInputUsdPerMtok,
+  getSeed20CodeOutputUsdPerMtok,
+  isSeed20CodePublicModelId,
+} from './seed-20-code.ts'
 
 export type InferenceModelOffer = {
   publicId: string
@@ -273,9 +424,57 @@ const INFERENCE_MODELS: InferenceModelOffer[] = [
     supportsTrainingOptIn: true,
   },
   {
-    publicId: QWEN_37_FLASH_PUBLIC_MODEL_ID,
-    upstreamModelId: QWEN_37_FLASH_UPSTREAM_OPENROUTER_MODEL_ID,
-    displayName: QWEN_37_FLASH_DISPLAY_NAME,
+    publicId: CLAUDE_HAIKU_55_PUBLIC_MODEL_ID,
+    upstreamModelId: CLAUDE_HAIKU_55_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: CLAUDE_HAIKU_55_DISPLAY_NAME,
+    supportsTrainingOptIn: false,
+  },
+  {
+    publicId: GPT_61_TERRA_PUBLIC_MODEL_ID,
+    upstreamModelId: GPT_61_TERRA_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: GPT_61_TERRA_DISPLAY_NAME,
+    supportsTrainingOptIn: false,
+  },
+  {
+    publicId: CLAUDE_SONNET_55_PUBLIC_MODEL_ID,
+    upstreamModelId: CLAUDE_SONNET_55_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: CLAUDE_SONNET_55_DISPLAY_NAME,
+    supportsTrainingOptIn: false,
+  },
+  {
+    publicId: CLAUDE_OPUS_55_PUBLIC_MODEL_ID,
+    upstreamModelId: CLAUDE_OPUS_55_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: CLAUDE_OPUS_55_DISPLAY_NAME,
+    supportsTrainingOptIn: false,
+  },
+  {
+    publicId: GPT_62_SOL_PUBLIC_MODEL_ID,
+    upstreamModelId: GPT_62_SOL_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: GPT_62_SOL_DISPLAY_NAME,
+    supportsTrainingOptIn: false,
+  },
+  {
+    publicId: GPT_63_ASTRA_PUBLIC_MODEL_ID,
+    upstreamModelId: GPT_63_ASTRA_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: GPT_63_ASTRA_DISPLAY_NAME,
+    supportsTrainingOptIn: false,
+  },
+  {
+    publicId: GLM_53_FLASHX_PUBLIC_MODEL_ID,
+    upstreamModelId: GLM_53_FLASHX_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: GLM_53_FLASHX_DISPLAY_NAME,
+    supportsTrainingOptIn: true,
+  },
+  {
+    publicId: MINIMAX_M31_FLASH_PUBLIC_MODEL_ID,
+    upstreamModelId: MINIMAX_M31_FLASH_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: MINIMAX_M31_FLASH_DISPLAY_NAME,
+    supportsTrainingOptIn: true,
+  },
+  {
+    publicId: QWEN4_MAX_PUBLIC_MODEL_ID,
+    upstreamModelId: QWEN4_MAX_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: QWEN4_MAX_DISPLAY_NAME,
     supportsTrainingOptIn: true,
   },
   {
@@ -291,6 +490,12 @@ const INFERENCE_MODELS: InferenceModelOffer[] = [
     supportsTrainingOptIn: true,
   },
   {
+    publicId: HY4_FLASH_PUBLIC_MODEL_ID,
+    upstreamModelId: HY4_FLASH_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: HY4_FLASH_DISPLAY_NAME,
+    supportsTrainingOptIn: true,
+  },
+  {
     publicId: NEMOTRON_PUBLIC_MODEL_ID,
     upstreamModelId: NEMOTRON_UPSTREAM_OPENROUTER_MODEL_ID,
     displayName: NEMOTRON_DISPLAY_NAME,
@@ -303,15 +508,9 @@ const INFERENCE_MODELS: InferenceModelOffer[] = [
     supportsTrainingOptIn: true,
   },
   {
-    publicId: KAT_CODER_PRO_PUBLIC_MODEL_ID,
-    upstreamModelId: KAT_CODER_PRO_UPSTREAM_OPENROUTER_MODEL_ID,
-    displayName: KAT_CODER_PRO_DISPLAY_NAME,
-    supportsTrainingOptIn: true,
-  },
-  {
-    publicId: KIMI_K26_PUBLIC_MODEL_ID,
-    upstreamModelId: KIMI_K26_UPSTREAM_OPENROUTER_MODEL_ID,
-    displayName: KIMI_K26_DISPLAY_NAME,
+    publicId: MIMO_V26_PRO_PUBLIC_MODEL_ID,
+    upstreamModelId: MIMO_V26_PRO_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: MIMO_V26_PRO_DISPLAY_NAME,
     supportsTrainingOptIn: true,
   },
   {
@@ -327,9 +526,9 @@ const INFERENCE_MODELS: InferenceModelOffer[] = [
     supportsTrainingOptIn: true,
   },
   {
-    publicId: TRINITY_LARGE_THINKING_PUBLIC_MODEL_ID,
-    upstreamModelId: TRINITY_LARGE_THINKING_UPSTREAM_OPENROUTER_MODEL_ID,
-    displayName: TRINITY_LARGE_THINKING_DISPLAY_NAME,
+    publicId: STEP_5_PUBLIC_MODEL_ID,
+    upstreamModelId: STEP_5_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: STEP_5_DISPLAY_NAME,
     supportsTrainingOptIn: true,
   },
   {
@@ -339,34 +538,58 @@ const INFERENCE_MODELS: InferenceModelOffer[] = [
     supportsTrainingOptIn: true,
   },
   {
-    publicId: QWEN_38_24T_PUBLIC_MODEL_ID,
-    upstreamModelId: QWEN_38_24T_UPSTREAM_OPENROUTER_MODEL_ID,
-    displayName: QWEN_38_24T_DISPLAY_NAME,
-    supportsTrainingOptIn: true,
-  },
-  {
-    publicId: MUSE_GLIMMER_30B_PUBLIC_MODEL_ID,
-    upstreamModelId: MUSE_GLIMMER_30B_UPSTREAM_OPENROUTER_MODEL_ID,
-    displayName: MUSE_GLIMMER_30B_DISPLAY_NAME,
-    supportsTrainingOptIn: true,
-  },
-  {
-    publicId: MUSE_SPARK_12_PUBLIC_MODEL_ID,
-    upstreamModelId: MUSE_SPARK_12_UPSTREAM_OPENROUTER_MODEL_ID,
-    displayName: MUSE_SPARK_12_DISPLAY_NAME,
-    supportsTrainingOptIn: true,
-  },
-  {
     publicId: QWEN_38_27B_PUBLIC_MODEL_ID,
     upstreamModelId: QWEN_38_27B_UPSTREAM_OPENROUTER_MODEL_ID,
     displayName: QWEN_38_27B_DISPLAY_NAME,
     supportsTrainingOptIn: true,
   },
   {
-    publicId: LAGUNA_S_21_PUBLIC_MODEL_ID,
-    upstreamModelId: LAGUNA_S_21_UPSTREAM_OPENROUTER_MODEL_ID,
-    displayName: LAGUNA_S_21_DISPLAY_NAME,
+    publicId: MUSE_EMBER_PUBLIC_MODEL_ID,
+    upstreamModelId: MUSE_EMBER_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: MUSE_EMBER_DISPLAY_NAME,
     supportsTrainingOptIn: true,
+  },
+  {
+    publicId: MUSE_EMBER_11_PUBLIC_MODEL_ID,
+    upstreamModelId: MUSE_EMBER_11_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: MUSE_EMBER_11_DISPLAY_NAME,
+    supportsTrainingOptIn: false,
+  },
+  {
+    publicId: AMAZON_ERGO_PUBLIC_MODEL_ID,
+    upstreamModelId: AMAZON_ERGO_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: AMAZON_ERGO_DISPLAY_NAME,
+    supportsTrainingOptIn: true,
+  },
+  {
+    publicId: LING_32_AIR_PUBLIC_MODEL_ID,
+    upstreamModelId: LING_32_AIR_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: LING_32_AIR_DISPLAY_NAME,
+    supportsTrainingOptIn: true,
+  },
+  {
+    publicId: MIMO_V26_FLASH_PUBLIC_MODEL_ID,
+    upstreamModelId: MIMO_V26_FLASH_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: MIMO_V26_FLASH_DISPLAY_NAME,
+    supportsTrainingOptIn: true,
+  },
+  {
+    publicId: MUSE_SPARK_OPEN_PUBLIC_MODEL_ID,
+    upstreamModelId: MUSE_SPARK_OPEN_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: MUSE_SPARK_OPEN_DISPLAY_NAME,
+    supportsTrainingOptIn: true,
+  },
+  {
+    publicId: GEMINI_4_NEON_PUBLIC_MODEL_ID,
+    upstreamModelId: GEMINI_4_NEON_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: GEMINI_4_NEON_DISPLAY_NAME,
+    supportsTrainingOptIn: false,
+  },
+  {
+    publicId: GEMINI_HELIUM_PUBLIC_MODEL_ID,
+    upstreamModelId: GEMINI_HELIUM_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: GEMINI_HELIUM_DISPLAY_NAME,
+    supportsTrainingOptIn: false,
   },
   {
     publicId: GROK_46_PUBLIC_MODEL_ID,
@@ -392,6 +615,18 @@ const INFERENCE_MODELS: InferenceModelOffer[] = [
     displayName: FUGU_ULTRA_DISPLAY_NAME,
     supportsTrainingOptIn: false,
   },
+  {
+    publicId: MISTRAL_5_NANO_PUBLIC_MODEL_ID,
+    upstreamModelId: MISTRAL_5_NANO_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: MISTRAL_5_NANO_DISPLAY_NAME,
+    supportsTrainingOptIn: false,
+  },
+  {
+    publicId: MISTRAL_5_FLASH_PUBLIC_MODEL_ID,
+    upstreamModelId: MISTRAL_5_FLASH_UPSTREAM_OPENROUTER_MODEL_ID,
+    displayName: MISTRAL_5_FLASH_DISPLAY_NAME,
+    supportsTrainingOptIn: false,
+  },
 ]
 
 const ADDITIONAL_LISTED_RATE_CARDS = [
@@ -412,30 +647,6 @@ const ADDITIONAL_LISTED_RATE_CARDS = [
     marketOutputUsdPerMtok: SEED_20_CODE_MARKET_OUTPUT_USD_PER_MTOK,
   },
   {
-    match: isQwen3824tPublicModelId,
-    publicId: QWEN_38_24T_PUBLIC_MODEL_ID,
-    getInput: getQwen3824tInputUsdPerMtok,
-    getOutput: getQwen3824tOutputUsdPerMtok,
-    marketInputUsdPerMtok: QWEN_38_24T_MARKET_INPUT_USD_PER_MTOK,
-    marketOutputUsdPerMtok: QWEN_38_24T_MARKET_OUTPUT_USD_PER_MTOK,
-  },
-  {
-    match: isMuseGlimmer30bPublicModelId,
-    publicId: MUSE_GLIMMER_30B_PUBLIC_MODEL_ID,
-    getInput: getMuseGlimmer30bInputUsdPerMtok,
-    getOutput: getMuseGlimmer30bOutputUsdPerMtok,
-    marketInputUsdPerMtok: MUSE_GLIMMER_30B_MARKET_INPUT_USD_PER_MTOK,
-    marketOutputUsdPerMtok: MUSE_GLIMMER_30B_MARKET_OUTPUT_USD_PER_MTOK,
-  },
-  {
-    match: isMuseSpark12PublicModelId,
-    publicId: MUSE_SPARK_12_PUBLIC_MODEL_ID,
-    getInput: getMuseSpark12InputUsdPerMtok,
-    getOutput: getMuseSpark12OutputUsdPerMtok,
-    marketInputUsdPerMtok: MUSE_SPARK_12_MARKET_INPUT_USD_PER_MTOK,
-    marketOutputUsdPerMtok: MUSE_SPARK_12_MARKET_OUTPUT_USD_PER_MTOK,
-  },
-  {
     match: isQwen3827bPublicModelId,
     publicId: QWEN_38_27B_PUBLIC_MODEL_ID,
     getInput: getQwen3827bInputUsdPerMtok,
@@ -444,12 +655,173 @@ const ADDITIONAL_LISTED_RATE_CARDS = [
     marketOutputUsdPerMtok: QWEN_38_27B_MARKET_OUTPUT_USD_PER_MTOK,
   },
   {
-    match: isLagunaS21PublicModelId,
-    publicId: LAGUNA_S_21_PUBLIC_MODEL_ID,
-    getInput: getLagunaS21InputUsdPerMtok,
-    getOutput: getLagunaS21OutputUsdPerMtok,
-    marketInputUsdPerMtok: LAGUNA_S_21_MARKET_INPUT_USD_PER_MTOK,
-    marketOutputUsdPerMtok: LAGUNA_S_21_MARKET_OUTPUT_USD_PER_MTOK,
+    match: isStep5PublicModelId,
+    publicId: STEP_5_PUBLIC_MODEL_ID,
+    getInput: getStep5InputUsdPerMtok,
+    getOutput: getStep5OutputUsdPerMtok,
+    marketInputUsdPerMtok: STEP_5_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: STEP_5_MARKET_OUTPUT_USD_PER_MTOK,
+  },
+  {
+    match: isQwen4MaxPublicModelId,
+    publicId: QWEN4_MAX_PUBLIC_MODEL_ID,
+    getInput: getQwen4MaxInputUsdPerMtok,
+    getOutput: getQwen4MaxOutputUsdPerMtok,
+    marketInputUsdPerMtok: QWEN4_MAX_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: QWEN4_MAX_MARKET_OUTPUT_USD_PER_MTOK,
+  },
+  {
+    match: isMimoV26ProPublicModelId,
+    publicId: MIMO_V26_PRO_PUBLIC_MODEL_ID,
+    getInput: getMimoV26ProInputUsdPerMtok,
+    getOutput: getMimoV26ProOutputUsdPerMtok,
+    marketInputUsdPerMtok: MIMO_V26_PRO_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: MIMO_V26_PRO_MARKET_OUTPUT_USD_PER_MTOK,
+  },
+  {
+    match: isMuseEmberPublicModelId,
+    publicId: MUSE_EMBER_PUBLIC_MODEL_ID,
+    getInput: getMuseEmberInputUsdPerMtok,
+    getOutput: getMuseEmberOutputUsdPerMtok,
+    marketInputUsdPerMtok: MUSE_EMBER_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: MUSE_EMBER_MARKET_OUTPUT_USD_PER_MTOK,
+  },
+  {
+    match: isMuseEmber11PublicModelId,
+    publicId: MUSE_EMBER_11_PUBLIC_MODEL_ID,
+    getInput: getMuseEmber11InputUsdPerMtok,
+    getOutput: getMuseEmber11OutputUsdPerMtok,
+    marketInputUsdPerMtok: MUSE_EMBER_11_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: MUSE_EMBER_11_MARKET_OUTPUT_USD_PER_MTOK,
+    eligibleForTrainingOptIn: false,
+  },
+  {
+    match: isHy4FlashPublicModelId,
+    publicId: HY4_FLASH_PUBLIC_MODEL_ID,
+    getInput: getHy4FlashInputUsdPerMtok,
+    getOutput: getHy4FlashOutputUsdPerMtok,
+    marketInputUsdPerMtok: HY4_FLASH_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: HY4_FLASH_MARKET_OUTPUT_USD_PER_MTOK,
+  },
+  {
+    match: isAmazonErgoPublicModelId,
+    publicId: AMAZON_ERGO_PUBLIC_MODEL_ID,
+    getInput: getAmazonErgoInputUsdPerMtok,
+    getOutput: getAmazonErgoOutputUsdPerMtok,
+    marketInputUsdPerMtok: AMAZON_ERGO_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: AMAZON_ERGO_MARKET_OUTPUT_USD_PER_MTOK,
+  },
+  {
+    match: isLing32AirPublicModelId,
+    publicId: LING_32_AIR_PUBLIC_MODEL_ID,
+    getInput: getLing32AirInputUsdPerMtok,
+    getOutput: getLing32AirOutputUsdPerMtok,
+    marketInputUsdPerMtok: LING_32_AIR_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: LING_32_AIR_MARKET_OUTPUT_USD_PER_MTOK,
+  },
+  {
+    match: isMimoV26FlashPublicModelId,
+    publicId: MIMO_V26_FLASH_PUBLIC_MODEL_ID,
+    getInput: getMimoV26FlashInputUsdPerMtok,
+    getOutput: getMimoV26FlashOutputUsdPerMtok,
+    marketInputUsdPerMtok: MIMO_V26_FLASH_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: MIMO_V26_FLASH_MARKET_OUTPUT_USD_PER_MTOK,
+  },
+  {
+    match: isMuseSparkOpenPublicModelId,
+    publicId: MUSE_SPARK_OPEN_PUBLIC_MODEL_ID,
+    getInput: getMuseSparkOpenInputUsdPerMtok,
+    getOutput: getMuseSparkOpenOutputUsdPerMtok,
+    marketInputUsdPerMtok: MUSE_SPARK_OPEN_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: MUSE_SPARK_OPEN_MARKET_OUTPUT_USD_PER_MTOK,
+  },
+  {
+    match: isClaudeHaiku55PublicModelId,
+    publicId: CLAUDE_HAIKU_55_PUBLIC_MODEL_ID,
+    getInput: getClaudeHaiku55InputUsdPerMtok,
+    getOutput: getClaudeHaiku55OutputUsdPerMtok,
+    marketInputUsdPerMtok: CLAUDE_HAIKU_55_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: CLAUDE_HAIKU_55_MARKET_OUTPUT_USD_PER_MTOK,
+    eligibleForTrainingOptIn: false,
+  },
+  {
+    match: isGpt61TerraPublicModelId,
+    publicId: GPT_61_TERRA_PUBLIC_MODEL_ID,
+    getInput: getGpt61TerraInputUsdPerMtok,
+    getOutput: getGpt61TerraOutputUsdPerMtok,
+    marketInputUsdPerMtok: GPT_61_TERRA_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: GPT_61_TERRA_MARKET_OUTPUT_USD_PER_MTOK,
+    eligibleForTrainingOptIn: false,
+  },
+  {
+    match: isClaudeSonnet55PublicModelId,
+    publicId: CLAUDE_SONNET_55_PUBLIC_MODEL_ID,
+    getInput: getClaudeSonnet55InputUsdPerMtok,
+    getOutput: getClaudeSonnet55OutputUsdPerMtok,
+    marketInputUsdPerMtok: CLAUDE_SONNET_55_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: CLAUDE_SONNET_55_MARKET_OUTPUT_USD_PER_MTOK,
+    eligibleForTrainingOptIn: false,
+  },
+  {
+    match: isClaudeOpus55PublicModelId,
+    publicId: CLAUDE_OPUS_55_PUBLIC_MODEL_ID,
+    getInput: getClaudeOpus55InputUsdPerMtok,
+    getOutput: getClaudeOpus55OutputUsdPerMtok,
+    marketInputUsdPerMtok: CLAUDE_OPUS_55_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: CLAUDE_OPUS_55_MARKET_OUTPUT_USD_PER_MTOK,
+    eligibleForTrainingOptIn: false,
+  },
+  {
+    match: isGpt62SolPublicModelId,
+    publicId: GPT_62_SOL_PUBLIC_MODEL_ID,
+    getInput: getGpt62SolInputUsdPerMtok,
+    getOutput: getGpt62SolOutputUsdPerMtok,
+    marketInputUsdPerMtok: GPT_62_SOL_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: GPT_62_SOL_MARKET_OUTPUT_USD_PER_MTOK,
+    eligibleForTrainingOptIn: false,
+  },
+  {
+    match: isGpt63AstraPublicModelId,
+    publicId: GPT_63_ASTRA_PUBLIC_MODEL_ID,
+    getInput: getGpt63AstraInputUsdPerMtok,
+    getOutput: getGpt63AstraOutputUsdPerMtok,
+    marketInputUsdPerMtok: GPT_63_ASTRA_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: GPT_63_ASTRA_MARKET_OUTPUT_USD_PER_MTOK,
+    eligibleForTrainingOptIn: false,
+  },
+  {
+    match: isGlm53FlashXPublicModelId,
+    publicId: GLM_53_FLASHX_PUBLIC_MODEL_ID,
+    getInput: getGlm53FlashXInputUsdPerMtok,
+    getOutput: getGlm53FlashXOutputUsdPerMtok,
+    marketInputUsdPerMtok: GLM_53_FLASHX_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: GLM_53_FLASHX_MARKET_OUTPUT_USD_PER_MTOK,
+  },
+  {
+    match: isMinimaxM31FlashPublicModelId,
+    publicId: MINIMAX_M31_FLASH_PUBLIC_MODEL_ID,
+    getInput: getMinimaxM31FlashInputUsdPerMtok,
+    getOutput: getMinimaxM31FlashOutputUsdPerMtok,
+    marketInputUsdPerMtok: MINIMAX_M31_FLASH_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: MINIMAX_M31_FLASH_MARKET_OUTPUT_USD_PER_MTOK,
+  },
+  {
+    match: isGemini4NeonPublicModelId,
+    publicId: GEMINI_4_NEON_PUBLIC_MODEL_ID,
+    getInput: getGemini4NeonInputUsdPerMtok,
+    getOutput: getGemini4NeonOutputUsdPerMtok,
+    marketInputUsdPerMtok: GEMINI_4_NEON_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: GEMINI_4_NEON_MARKET_OUTPUT_USD_PER_MTOK,
+    eligibleForTrainingOptIn: false,
+  },
+  {
+    match: isGeminiHeliumPublicModelId,
+    publicId: GEMINI_HELIUM_PUBLIC_MODEL_ID,
+    getInput: getGeminiHeliumInputUsdPerMtok,
+    getOutput: getGeminiHeliumOutputUsdPerMtok,
+    marketInputUsdPerMtok: GEMINI_HELIUM_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: GEMINI_HELIUM_MARKET_OUTPUT_USD_PER_MTOK,
+    eligibleForTrainingOptIn: false,
   },
   {
     match: isGrok46PublicModelId,
@@ -485,6 +857,24 @@ const ADDITIONAL_LISTED_RATE_CARDS = [
     getOutput: getFuguUltraOutputUsdPerMtok,
     marketInputUsdPerMtok: FUGU_ULTRA_MARKET_INPUT_USD_PER_MTOK,
     marketOutputUsdPerMtok: FUGU_ULTRA_MARKET_OUTPUT_USD_PER_MTOK,
+    eligibleForTrainingOptIn: false,
+  },
+  {
+    match: isMistral5NanoPublicModelId,
+    publicId: MISTRAL_5_NANO_PUBLIC_MODEL_ID,
+    getInput: getMistral5NanoInputUsdPerMtok,
+    getOutput: getMistral5NanoOutputUsdPerMtok,
+    marketInputUsdPerMtok: MISTRAL_5_NANO_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: MISTRAL_5_NANO_MARKET_OUTPUT_USD_PER_MTOK,
+    eligibleForTrainingOptIn: false,
+  },
+  {
+    match: isMistral5FlashPublicModelId,
+    publicId: MISTRAL_5_FLASH_PUBLIC_MODEL_ID,
+    getInput: getMistral5FlashInputUsdPerMtok,
+    getOutput: getMistral5FlashOutputUsdPerMtok,
+    marketInputUsdPerMtok: MISTRAL_5_FLASH_MARKET_INPUT_USD_PER_MTOK,
+    marketOutputUsdPerMtok: MISTRAL_5_FLASH_MARKET_OUTPUT_USD_PER_MTOK,
     eligibleForTrainingOptIn: false,
   },
 ] as const
@@ -549,9 +939,6 @@ export function resolveInferenceModel(modelId: string | null | undefined) {
   if (isDeepSeekV41FlashPublicModelId(normalized)) {
     return INFERENCE_MODELS.find((m) => m.publicId === DEEPSEEK_V41_FLASH_PUBLIC_MODEL_ID) ?? null
   }
-  if (isQwen37FlashPublicModelId(normalized)) {
-    return INFERENCE_MODELS.find((m) => m.publicId === QWEN_37_FLASH_PUBLIC_MODEL_ID) ?? null
-  }
   if (isLing30FlashPublicModelId(normalized)) {
     return INFERENCE_MODELS.find((m) => m.publicId === LING_30_FLASH_PUBLIC_MODEL_ID) ?? null
   }
@@ -564,20 +951,11 @@ export function resolveInferenceModel(modelId: string | null | undefined) {
   if (isMinimaxM3PublicModelId(normalized)) {
     return INFERENCE_MODELS.find((m) => m.publicId === MINIMAX_M3_PUBLIC_MODEL_ID) ?? null
   }
-  if (isKatCoderProPublicModelId(normalized)) {
-    return INFERENCE_MODELS.find((m) => m.publicId === KAT_CODER_PRO_PUBLIC_MODEL_ID) ?? null
-  }
-  if (isKimiK26PublicModelId(normalized)) {
-    return INFERENCE_MODELS.find((m) => m.publicId === KIMI_K26_PUBLIC_MODEL_ID) ?? null
-  }
   if (isKimiK27CodePublicModelId(normalized)) {
     return INFERENCE_MODELS.find((m) => m.publicId === KIMI_K27_CODE_PUBLIC_MODEL_ID) ?? null
   }
   if (isGlm51PublicModelId(normalized)) {
     return INFERENCE_MODELS.find((m) => m.publicId === GLM_51_PUBLIC_MODEL_ID) ?? null
-  }
-  if (isTrinityLargeThinkingPublicModelId(normalized)) {
-    return INFERENCE_MODELS.find((m) => m.publicId === TRINITY_LARGE_THINKING_PUBLIC_MODEL_ID) ?? null
   }
   const additional = findAdditionalListedRateCard(normalized)
   if (additional) {
@@ -677,19 +1055,29 @@ export function estimateInferenceUsageUsd(args: {
     return estimateTokenUsd({
       promptTokens,
       completionTokens,
-      inputRate: getDeepSeekV41FlashInputUsdPerMtok(trainingOptIn),
-      outputRate: getDeepSeekV41FlashOutputUsdPerMtok(trainingOptIn),
+      inputRate: getDeepSeekV41FlashInputUsdPerMtok(trainingOptIn, at),
+      outputRate: getDeepSeekV41FlashOutputUsdPerMtok(trainingOptIn, at),
       trainingOptIn,
     })
   }
 
-  if (isQwen37FlashPublicModelId(args.modelId)) {
+  if (isClaudeHaiku55PublicModelId(args.modelId)) {
     return estimateTokenUsd({
       promptTokens,
       completionTokens,
-      inputRate: getQwen37FlashInputUsdPerMtok(trainingOptIn),
-      outputRate: getQwen37FlashOutputUsdPerMtok(trainingOptIn),
-      trainingOptIn,
+      inputRate: getClaudeHaiku55TieredInputUsdPerMtok(promptTokens),
+      outputRate: getClaudeHaiku55TieredOutputUsdPerMtok(promptTokens),
+      trainingOptIn: false,
+    })
+  }
+
+  if (isGpt61TerraPublicModelId(args.modelId)) {
+    return estimateTokenUsd({
+      promptTokens,
+      completionTokens,
+      inputRate: getGpt61TerraTieredInputUsdPerMtok(promptTokens),
+      outputRate: getGpt61TerraTieredOutputUsdPerMtok(promptTokens),
+      trainingOptIn: false,
     })
   }
 
@@ -709,26 +1097,6 @@ export function estimateInferenceUsageUsd(args: {
       completionTokens,
       inputRate: getMinimaxM3InputUsdPerMtok(trainingOptIn),
       outputRate: getMinimaxM3OutputUsdPerMtok(trainingOptIn),
-      trainingOptIn,
-    })
-  }
-
-  if (isKatCoderProPublicModelId(args.modelId)) {
-    return estimateTokenUsd({
-      promptTokens,
-      completionTokens,
-      inputRate: getKatCoderProInputUsdPerMtok(trainingOptIn),
-      outputRate: getKatCoderProOutputUsdPerMtok(trainingOptIn),
-      trainingOptIn,
-    })
-  }
-
-  if (isKimiK26PublicModelId(args.modelId)) {
-    return estimateTokenUsd({
-      promptTokens,
-      completionTokens,
-      inputRate: getKimiK26InputUsdPerMtok(trainingOptIn),
-      outputRate: getKimiK26OutputUsdPerMtok(trainingOptIn),
       trainingOptIn,
     })
   }
@@ -753,13 +1121,53 @@ export function estimateInferenceUsageUsd(args: {
     })
   }
 
-  if (isTrinityLargeThinkingPublicModelId(args.modelId)) {
+  if (isGpt62SolPublicModelId(args.modelId)) {
     return estimateTokenUsd({
       promptTokens,
       completionTokens,
-      inputRate: getTrinityLargeThinkingInputUsdPerMtok(trainingOptIn),
-      outputRate: getTrinityLargeThinkingOutputUsdPerMtok(trainingOptIn),
+      inputRate: getGpt62SolTieredInputUsdPerMtok(promptTokens),
+      outputRate: getGpt62SolTieredOutputUsdPerMtok(promptTokens),
+      trainingOptIn: false,
+    })
+  }
+
+  if (isGpt63AstraPublicModelId(args.modelId)) {
+    return estimateTokenUsd({
+      promptTokens,
+      completionTokens,
+      inputRate: getGpt63AstraTieredInputUsdPerMtok(promptTokens),
+      outputRate: getGpt63AstraTieredOutputUsdPerMtok(promptTokens),
+      trainingOptIn: false,
+    })
+  }
+
+  if (isMinimaxM31FlashPublicModelId(args.modelId)) {
+    return estimateTokenUsd({
+      promptTokens,
+      completionTokens,
+      inputRate: getMinimaxM31FlashInputUsdPerMtok(trainingOptIn, at),
+      outputRate: getMinimaxM31FlashOutputUsdPerMtok(trainingOptIn, at),
       trainingOptIn,
+    })
+  }
+
+  if (isGrok46PublicModelId(args.modelId)) {
+    return estimateTokenUsd({
+      promptTokens,
+      completionTokens,
+      inputRate: getGrok46TieredInputUsdPerMtok(promptTokens),
+      outputRate: getGrok46TieredOutputUsdPerMtok(promptTokens),
+      trainingOptIn: false,
+    })
+  }
+
+  if (isFuguUltraPublicModelId(args.modelId)) {
+    return estimateTokenUsd({
+      promptTokens,
+      completionTokens,
+      inputRate: getFuguUltraTieredInputUsdPerMtok(promptTokens),
+      outputRate: getFuguUltraTieredOutputUsdPerMtok(promptTokens),
+      trainingOptIn: false,
     })
   }
 
@@ -869,17 +1277,6 @@ export function getInferenceModelRateCard(modelId: string, pricing?: InferencePr
     }
   }
 
-  if (isQwen37FlashPublicModelId(modelId)) {
-    return {
-      inputUsdPerMtok: getQwen37FlashInputUsdPerMtok(trainingOptIn),
-      outputUsdPerMtok: getQwen37FlashOutputUsdPerMtok(trainingOptIn),
-      marketInputUsdPerMtok: QWEN_37_FLASH_MARKET_INPUT_USD_PER_MTOK,
-      marketOutputUsdPerMtok: QWEN_37_FLASH_MARKET_OUTPUT_USD_PER_MTOK,
-      trainingOptIn,
-      trainingDiscountLabel: trainingOptIn ? '75% off (training opt-in)' : null,
-    }
-  }
-
   if (isLing30FlashPublicModelId(modelId)) {
     return {
       inputUsdPerMtok: getLing30FlashInputUsdPerMtok(trainingOptIn),
@@ -924,28 +1321,6 @@ export function getInferenceModelRateCard(modelId: string, pricing?: InferencePr
     }
   }
 
-  if (isKatCoderProPublicModelId(modelId)) {
-    return {
-      inputUsdPerMtok: getKatCoderProInputUsdPerMtok(trainingOptIn),
-      outputUsdPerMtok: getKatCoderProOutputUsdPerMtok(trainingOptIn),
-      marketInputUsdPerMtok: KAT_CODER_PRO_MARKET_INPUT_USD_PER_MTOK,
-      marketOutputUsdPerMtok: KAT_CODER_PRO_MARKET_OUTPUT_USD_PER_MTOK,
-      trainingOptIn,
-      trainingDiscountLabel: trainingOptIn ? '75% off (training opt-in)' : null,
-    }
-  }
-
-  if (isKimiK26PublicModelId(modelId)) {
-    return {
-      inputUsdPerMtok: getKimiK26InputUsdPerMtok(trainingOptIn),
-      outputUsdPerMtok: getKimiK26OutputUsdPerMtok(trainingOptIn),
-      marketInputUsdPerMtok: KIMI_K26_MARKET_INPUT_USD_PER_MTOK,
-      marketOutputUsdPerMtok: KIMI_K26_MARKET_OUTPUT_USD_PER_MTOK,
-      trainingOptIn,
-      trainingDiscountLabel: trainingOptIn ? '75% off (training opt-in)' : null,
-    }
-  }
-
   if (isKimiK27CodePublicModelId(modelId)) {
     return {
       inputUsdPerMtok: getKimiK27CodeInputUsdPerMtok(trainingOptIn),
@@ -968,12 +1343,13 @@ export function getInferenceModelRateCard(modelId: string, pricing?: InferencePr
     }
   }
 
-  if (isTrinityLargeThinkingPublicModelId(modelId)) {
+  if (isMinimaxM31FlashPublicModelId(modelId)) {
+    const at = pricing?.at ?? new Date()
     return {
-      inputUsdPerMtok: getTrinityLargeThinkingInputUsdPerMtok(trainingOptIn),
-      outputUsdPerMtok: getTrinityLargeThinkingOutputUsdPerMtok(trainingOptIn),
-      marketInputUsdPerMtok: TRINITY_LARGE_THINKING_MARKET_INPUT_USD_PER_MTOK,
-      marketOutputUsdPerMtok: TRINITY_LARGE_THINKING_MARKET_OUTPUT_USD_PER_MTOK,
+      inputUsdPerMtok: getMinimaxM31FlashInputUsdPerMtok(trainingOptIn, at),
+      outputUsdPerMtok: getMinimaxM31FlashOutputUsdPerMtok(trainingOptIn, at),
+      marketInputUsdPerMtok: MINIMAX_M31_FLASH_MARKET_INPUT_USD_PER_MTOK,
+      marketOutputUsdPerMtok: MINIMAX_M31_FLASH_MARKET_OUTPUT_USD_PER_MTOK,
       trainingOptIn,
       trainingDiscountLabel: trainingOptIn ? '75% off (training opt-in)' : null,
     }

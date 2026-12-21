@@ -1,16 +1,17 @@
-import { humanizeCritiqueCodeWebError } from './critique-code-web-ui.ts'
+import { humanizeCritiqueCodeWebError } from './critique-code-errors.ts'
 import { renderCritiqueCodeTuiMarkdown, takeCompleteTuiMarkdown } from './critique-code-tui-markdown.ts'
+import { clipToWidth, splitToWidth, stripAnsi, terminalWidth } from './critique-code-tui-width.ts'
 
 export const TUI_RESET = '\x1b[0m'
 export const TUI_BOLD = '\x1b[1m'
 export const TUI_DIM = '\x1b[2m'
 export const TUI_ITALIC = '\x1b[3m'
 export const TUI_INVERSE = '\x1b[7m'
-export const TUI_RED = '\x1b[38;2;230;25;25m'
+export const TUI_RED = '\x1b[38;2;255;111;92m'
 export const TUI_FG = '\x1b[38;2;234;234;234m'
-export const TUI_MUTED = '\x1b[38;2;142;142;142m'
-export const TUI_GREEN = '\x1b[38;2;74;246;38m'
-export const TUI_CYAN = '\x1b[38;2;88;196;255m'
+export const TUI_MUTED = '\x1b[38;2;143;154;170m'
+export const TUI_GREEN = '\x1b[38;2;111;219;158m'
+export const TUI_CYAN = '\x1b[38;2;102;209;213m'
 export const TUI_MAGENTA = '\x1b[38;2;232;121;249m'
 
 export type SettingsMenuRow = {
@@ -32,7 +33,7 @@ export function paint(enabled: boolean, codes: string, text: string): string {
 }
 
 export function visibleWidth(text: string): number {
-  return text.replace(/\x1b\[[0-9;]*m/g, '').length
+  return terminalWidth(text)
 }
 
 function padRow(left: string, right: string, innerWidth: number): string {
@@ -41,12 +42,7 @@ function padRow(left: string, right: string, innerWidth: number): string {
 }
 
 function clip(text: string, max: number): string {
-  if (max <= 0) return ''
-  if (visibleWidth(text) <= max) return text
-  const plain = text.replace(/\x1b\[[0-9;]*m/g, '')
-  if (plain.length <= max) return plain
-  if (max <= 1) return '…'
-  return `${plain.slice(0, max - 1)}…`
+  return clipToWidth(text, max)
 }
 
 export function formatRule(width: number): string {
@@ -77,12 +73,9 @@ export function wrapPlain(text: string, width: number): string[] {
         current = word
         return
       }
-      let rest = word
-      while (visibleWidth(rest) > max) {
-        lines.push(rest.slice(0, max))
-        rest = rest.slice(max)
-      }
-      current = rest
+      const pieces = splitToWidth(word, max)
+      current = pieces.pop() ?? ''
+      lines.push(...pieces)
       return
     }
     if (visibleWidth(current) + 1 + visibleWidth(word) <= max) {
@@ -98,6 +91,25 @@ export function wrapPlain(text: string, width: number): string[] {
   return lines.length > 0 ? lines : ['']
 }
 
+export type ProgramStatusState = 'working' | 'blocked' | 'done' | 'failed' | 'idle'
+
+/**
+ * OSC 7501 Program Status Protocol (Pi 1.1+): terminal hosts track agent
+ * state from these sequences. Emits nothing on non-TTY output or when
+ * PI_PROGRAM_STATUS=0 opts the host out.
+ */
+export function formatProgramStatus(
+  state: ProgramStatusState,
+  label?: string,
+  options?: { tty?: boolean; env?: NodeJS.ProcessEnv },
+): string {
+  if (options?.tty === false) return ''
+  const env = options?.env ?? process.env
+  if (env.PI_PROGRAM_STATUS === '0') return ''
+  const safeLabel = (label ?? '').replace(/[\x00-\x1f\x7f-\x9f;]/g, ' ').trim().slice(0, 64)
+  return safeLabel ? `\x1b]7501;state=${state};label=${safeLabel}\x07` : `\x1b]7501;state=${state}\x07`
+}
+
 export function formatSelectPanel(input: {
   title: string
   items: readonly SettingsMenuRow[]
@@ -105,25 +117,66 @@ export function formatSelectPanel(input: {
   query?: string
   hints?: string
   width?: number
+  terminalRows?: number
+  maxVisible?: number
   color?: boolean
 }): string {
   const color = input.color === true
-  const width = Math.max(48, input.width ?? 80)
+  const width = Math.max(12, input.width ?? 80)
   const inner = width - 2
   const selected = input.selected
+  const query = input.query?.trim()
+  const hints = input.hints ?? 'type to filter   ↑↓ move   ⏎ select   esc cancel'
+  const hintRows = wrapPlain(hints, inner - 2)
+  const indexLabels: string[] = []
+  let n = 1
+  for (const item of input.items) {
+    const isBack = item.value === 'back' || item.value === 'done'
+    indexLabels.push(isBack ? '0' : String(n++))
+  }
+  // Keep the live menu inside one screen, including the final newline.
+  // Non-interactive numbered lists still print the complete descriptions.
+  if (input.terminalRows && selected !== undefined) {
+    const height = Math.max(1, input.terminalRows - 1)
+    const total = input.items.length
+    const active = input.items[selected]
+    const count = Math.max(1, Math.min(input.maxVisible ?? 14, height - 5))
+    const start = Math.max(0, Math.min(selected - Math.floor(count / 2), total - count))
+    const end = Math.min(total, start + count)
+    const lines: string[] = []
+    const plain = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')
+    const detail = query ? '  /' + query : '  ' + (active ? selected + 1 : 0) + '/' + total
+    if (height >= 2) lines.push(paint(color, TUI_BOLD + TUI_RED, clip((width >= 52 ? '┌ CRITIQUECODE  ' : '┌ ') + plain(input.title) + detail, width)))
+    if (start && height >= 6) lines.push(paint(color, TUI_MUTED, '  ↑ ' + start + ' above'))
+    for (let index = start; index < end; index++) {
+      const row = input.items[index]!
+      const command = row.value.startsWith('/') ? row.value + '  ' : ''
+      const text = clip((index === selected ? '▸ ' : '  ') + command + plain(row.label), width)
+      lines.push(paint(color, index === selected ? TUI_CYAN + TUI_BOLD : '', text))
+    }
+    if (!total) lines.push('  No matches')
+    if (end < total && height >= 6) lines.push(paint(color, TUI_MUTED, '  ↓ ' + (total - end) + ' below'))
+    if (active?.description && lines.length + 1 < height) lines.push(paint(color, TUI_MUTED, clip('  ' + plain(active.description), width)))
+    if (lines.length < height) lines.push(paint(color, TUI_MUTED, clip('└ ' + hints, width)))
+    return lines.join('\n') + '\n'
+  }
+  const maxItems = Math.max(1, input.maxVisible ?? (selected === undefined ? input.items.length : 16))
+  const start = Math.max(0, Math.min((selected ?? 0) - Math.floor(maxItems / 2), input.items.length - maxItems))
+  const end = Math.min(input.items.length, start + maxItems)
   const lines = [
     `┌ ${paint(color, `${TUI_BOLD}${TUI_RED}`, 'CRITIQUECODE')}  ${paint(color, `${TUI_BOLD}${TUI_FG}`, input.title.toUpperCase())}`,
     `│`,
   ]
-  const query = input.query?.trim()
   if (query) {
     lines.push(`│ ${paint(color, TUI_CYAN, `/${query}`)}`)
     lines.push('│')
   }
-  let n = 1
-  input.items.forEach((item, index) => {
-    const isBack = item.value === 'back' || item.value === 'done'
-    const indexLabel = isBack ? '0' : String(n++)
+  if (start > 0) {
+    lines.push(`│ ${paint(color, TUI_MUTED, `↑ ${start} above`)}`)
+  }
+  for (let index = start; index < end; index += 1) {
+    const item = input.items[index]!
+    const indexLabel = indexLabels[index]!
     const active = selected != null && selected >= 0 && index === selected
     const marker = active ? paint(color, `${TUI_BOLD}${TUI_CYAN}`, '▸') : ' '
     const number = paint(color, active ? `${TUI_BOLD}${TUI_FG}` : TUI_MUTED, indexLabel.padStart(2, ' '))
@@ -132,15 +185,16 @@ export function formatSelectPanel(input: {
     const description = (item.description ?? '').trim()
     if (!description) {
       lines.push('│')
-      return
+      continue
     }
     for (const row of wrapPlain(description, inner - 8)) {
       lines.push(`│      ${paint(color, TUI_MUTED, row)}`)
     }
     lines.push('│')
-  })
-  const hints = input.hints ?? 'type to filter   ↑↓ move   ⏎ select   esc cancel'
-  const hintRows = wrapPlain(hints, inner - 2)
+  }
+  if (end < input.items.length) {
+    lines.push(`│ ${paint(color, TUI_MUTED, `↓ ${input.items.length - end} below`)}`)
+  }
   hintRows.forEach((row, index) => {
     const edge = index === 0 ? '└' : ' '
     lines.push(`${edge} ${paint(color, TUI_MUTED, row)}`)
@@ -165,11 +219,11 @@ export function formatMenuPanel(input: {
   })
 }
 
-export function formatPromptPanel(title: string, color: boolean, width = 72): string {
+export function formatPromptPanel(title: string, color: boolean, width = 72, secret = false): string {
   const inner = Math.max(40, Math.min(width, 100)) - 2
   return [
-    formatHeader(title, 'secret stays local', inner, color),
-    `│ ${paint(color, TUI_MUTED, clip('Paste a value. Empty line cancels. Keys are not written to logs.', inner - 2))} │`,
+    formatHeader(title, secret ? 'secret' : 'input', inner, color),
+    `│ ${paint(color, TUI_MUTED, clip(secret ? 'Enter a secret. Input is masked in interactive terminals.' : 'Type a value or paste it here.', inner - 2))} │`,
     formatFooter('enter submit  ·  empty cancel', inner, color),
     '',
   ].join('\n')
@@ -179,15 +233,21 @@ export function formatNote(message: string, color: boolean): string {
   return `${paint(color, TUI_GREEN, '●')} ${paint(color, TUI_FG, message)}\n`
 }
 
-export function formatAuthorBanner(model: string, color: boolean, width = 72, layout: 'full' | 'compact' = 'full'): string {
-  const inner = Math.max(40, Math.min(width, 120))
-  const wordmark = layout === 'compact' || inner < 56
-    ? `  ${paintGradient(color, 'CRITIQUECODE')}`
-    : CRITIQUE_WORDMARK.map((line) => `  ${paintGradient(color, line)}`).join('\n')
-  const modelLine = paint(color, TUI_MUTED, clip(`  ${model}`, inner))
-  const commands = paint(color, TUI_MUTED, clip('  /  /help  /review  /critique  /checkpoint  /status  /doctor  /done  /exit', inner))
-  const subtitle = `  ${paint(color, `${TUI_BOLD}${TUI_FG}`, 'CODE')}  ${paint(color, TUI_MUTED, 'author agent')}`
-  return `${wordmark}\n${subtitle}\n${modelLine}\n${commands}\n\n`
+export function formatAuthorBanner(model: string, color: boolean, width = 72, layout: 'full' | 'compact' = 'full', repo = ''): string {
+  const size = Math.max(8, Math.min(120, width - 1))
+  const brand = paint(color, TUI_RED + TUI_BOLD, '◈  CRITIQUECODE')
+  const muted = (s: string) => paint(color, TUI_MUTED, s)
+  const project = repo ? '  /  ' + repo.replace(/[\x00-\x1f\x7f-\x9f]/g, '') : ''
+  const lines = [
+    '  ' + brand + paint(color, TUI_BOLD, project) + muted('  ·  author agent'),
+    '  ' + paint(color, TUI_CYAN, model.replace(/[\x00-\x1f\x7f-\x9f]/g, '')),
+  ]
+  if (layout === 'full') {
+    lines.push(muted(size >= 60
+      ? '  /help commands    /review changes    /status session'
+      : '  /help   /review   /status'))
+  }
+  return '\n' + lines.map(line => clip(line, size)).join('\n') + '\n'
 }
 
 export type AuthorLiveEvent = {
@@ -197,6 +257,7 @@ export type AuthorLiveEvent = {
   tool_call_id?: string
   tool_action?: string
   detail?: string
+  duration_ms?: number
   error?: string
 }
 
@@ -217,39 +278,10 @@ function toolLabel(name: string | undefined): string {
   return TOOL_LABELS[raw] ?? raw.replace(/^critique_/, '').replaceAll('_', ' ')
 }
 
-function lerpChannel(from: number, to: number, t: number): number {
-  return Math.round(from + (to - from) * t)
-}
-
-export function paintGradient(enabled: boolean, text: string): string {
-  if (!enabled || !text) return text
-  const chars = [...text]
-  const last = Math.max(1, chars.length - 1)
-  return `${chars.map((character, index) => {
-    const t = index / last
-    const r = t < 0.5
-      ? lerpChannel(230, 88, t * 2)
-      : lerpChannel(88, 232, (t - 0.5) * 2)
-    const g = t < 0.5
-      ? lerpChannel(25, 196, t * 2)
-      : lerpChannel(196, 121, (t - 0.5) * 2)
-    const b = t < 0.5
-      ? lerpChannel(25, 255, t * 2)
-      : lerpChannel(255, 249, (t - 0.5) * 2)
-    return `\x1b[1m\x1b[38;2;${r};${g};${b}m${character}`
-  }).join('')}${TUI_RESET}`
-}
-
-const CRITIQUE_WORDMARK = [
-  '  ___ ___ ___ _____ ___ ___  _   _ ___',
-  ' / __| _ \\_ _|_   _|_ _/ _ \\| | | | __|',
-  '| (__|   /| |  | |  | | (_) | |_| | _|',
-  ' \\___|_|_\\___| |_| |___\\__\\_\\\\___/|___|',
-] as const
-
 export class AuthorActivityPrinter {
   readonly #write: (chunk: string) => void
-  readonly #color: boolean
+  #color: boolean
+  #failed = false
   readonly #tty: boolean
   #spinning = false
   #frame = 0
@@ -269,15 +301,27 @@ export class AuthorActivityPrinter {
   #operations: Array<{ id?: string; name?: string; label: string; state: 'running' | 'completed' | 'failed' | 'stopped' }> = []
   #history: Array<{ thread: string; text: string }> = []
   #thread = 'default'
+  readonly #showThinking: boolean
 
-  constructor(input: { write: (chunk: string) => void; color: boolean; tty: boolean; columns?: () => number }) {
+  constructor(input: {
+    write: (chunk: string) => void
+    color: boolean
+    tty: boolean
+    columns?: () => number
+    /** Stream raw reasoning into scrollback (default: status only). */
+    show_thinking?: boolean
+  }) {
     this.#write = input.write
     this.#color = input.color
     this.#tty = input.tty
     this.#columns = input.columns ?? (() => 100)
+    this.#showThinking = input.show_thinking ?? process.env.CRITIQUE_CODE_SHOW_THINKING === '1'
   }
 
+  setColor(enabled: boolean) { this.#color = enabled }
+
   startTurn(thread = 'default'): void {
+    this.#failed = false
     this.#thread = thread
     this.#stopSpinner()
     this.#status = 'working'
@@ -293,6 +337,7 @@ export class AuthorActivityPrinter {
     this.#startedAt = Date.now()
     this.#openLine = false
     if (!this.#tty) return
+    if (process.env.PI_PROGRAM_STATUS !== '0') this.#write(formatProgramStatus('working', 'CritiqueCode'))
     this.#spinning = true
     this.#timer = setInterval(() => this.#tick(), 80)
     this.#timer.unref()
@@ -302,10 +347,13 @@ export class AuthorActivityPrinter {
   handle(event: AuthorLiveEvent): void {
     if (event.type === 'reasoning_delta' && event.text) {
       if (this.#muteIfDump(event.text)) return
-      this.#status = 'thinking'
+      if (this.#tty && !this.#showThinking) {
+        this.#live('Thinking…')
+        return
+      }
       if (this.#tty) {
         this.#stopSpinner()
-        this.#thinking += event.text
+        this.#thinking += event.text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '')
         const newline = this.#thinking.lastIndexOf('\n')
         if (newline >= 0) {
           this.#clearOpenLine()
@@ -318,23 +366,32 @@ export class AuthorActivityPrinter {
         }
         return
       }
-      this.#live(this.#status)
+      this.#live('thinking')
       return
     }
     if (event.type === 'tool_started') {
       this.#finishThinking()
-      this.#status = this.#toolLine(event)
-      if (this.#operations.length < 1000) this.#operations.push({ id: event.tool_call_id, name: event.tool_name, label: this.#status, state: 'running' })
-      this.#live(this.#status)
+      const label = this.#toolLine(event)
+      if (this.#operations.length < 1000) this.#operations.push({ id: event.tool_call_id, name: event.tool_name, label, state: 'running' })
+      this.#live(label)
       return
     }
     if (event.type === 'tool_completed') {
       const operation = this.#operations.find((item) => item.state === 'running' && (event.tool_call_id ? item.id === event.tool_call_id : item.name === event.tool_name))
-      const line = operation?.label ?? this.#toolLine(event)
+      const baseLine = operation?.label ?? this.#toolLine(event)
+      const timing = typeof event.duration_ms === 'number' && event.duration_ms > 0 ? ` (${event.duration_ms}ms)` : ''
+      const line = `${baseLine}${timing}`
       if (operation) operation.state = event.error ? 'failed' : 'completed'
       else if (this.#operations.length < 1000) this.#operations.push({ id: event.tool_call_id, name: event.tool_name, label: line, state: event.error ? 'failed' : 'completed' })
       if (this.#trail.at(-1) !== line) this.#trail.push(line)
       this.#status = line
+      if (this.#tty && (event.error || /write|patch|check|run|edit|rename/i.test(event.tool_name ?? ''))) {
+        this.#stopSpinner()
+        this.#clearOpenLine()
+        const icon = event.error ? paint(this.#color, TUI_RED, '✗') : paint(this.#color, TUI_GREEN, '✓')
+        const suffix = event.error ? ` · ${clip(event.error, 80)}` : ''
+        this.#write(`  ${icon} ${paint(this.#color, TUI_MUTED, clip(`${line}${suffix}`, this.#width() - 6))}\n`)
+      }
       this.#live(line)
       return
     }
@@ -350,9 +407,13 @@ export class AuthorActivityPrinter {
       return
     }
     if (event.type === 'session_failed') {
+      if (this.#failed) return
+      this.#clearOpenLine()
+      this.#failed = true
       this.#commitTrail()
-      this.#write(`${this.#tag(TUI_RED, 'error')} ${humanizeCritiqueCodeWebError(event.error ?? 'session failed')}\n`)
+      this.#write(`${this.#tag(TUI_RED, 'error')} ${humanizeCritiqueCodeWebError(event.error ?? 'session failed', { surface: 'cli' })}\n`)
       this.#pendingNewline = false
+      if (this.#tty) this.#write(formatProgramStatus('failed'))
     }
   }
 
@@ -361,7 +422,7 @@ export class AuthorActivityPrinter {
     this.#commitTrail()
     if (this.#markdown) {
       this.#clearOpenLine()
-      const rendered = renderCritiqueCodeTuiMarkdown(this.#markdown, this.#color)
+      const rendered = renderCritiqueCodeTuiMarkdown(this.#markdown, this.#color, this.#width())
       if (rendered) this.#write(`${rendered}\n`)
       this.#markdown = ''
       this.#pendingNewline = false
@@ -377,6 +438,7 @@ export class AuthorActivityPrinter {
       this.#history.push({ thread: this.#thread, text: `Message ${this.#turn} · ${this.#operations.length} operations\n${this.#operations.map((item) => `  ${item.state === 'completed' ? '✓' : item.state === 'failed' ? '!' : '○'} ${item.label} · ${item.state}`).join('\n')}` })
       if (this.#history.length > 20) this.#history.shift()
     }
+    if (this.#tty && !this.#failed && process.env.PI_PROGRAM_STATUS !== '0') this.#write(formatProgramStatus('done'))
   }
 
   history(thread = 'default'): string {
@@ -386,6 +448,11 @@ export class AuthorActivityPrinter {
 
   #finishThinking(): void {
     if (!this.#thinking) return
+    if (this.#tty && !this.#showThinking) {
+      // Compact mode never committed reasoning to scrollback; drop it.
+      this.#thinking = ''
+      return
+    }
     this.#clearOpenLine()
     this.#write(`${paint(this.#color, TUI_DIM, this.#thinking)}\n`)
     this.#thinking = ''
@@ -397,15 +464,30 @@ export class AuthorActivityPrinter {
     this.#markdown = rest
     if (flush) {
       this.#clearOpenLine()
-      const rendered = renderCritiqueCodeTuiMarkdown(flush.replace(/\n$/, ''), this.#color)
+      const rendered = renderCritiqueCodeTuiMarkdown(flush.replace(/\n$/, ''), this.#color, this.#width())
       if (rendered) this.#write(`${rendered}\n`)
       this.#pendingNewline = false
     }
     if (this.#tty && rest && !rest.startsWith('```')) {
-      this.#clearOpenLine()
-      this.#write(`\r\x1b[2K${renderCritiqueCodeTuiMarkdown(rest, this.#color)}`)
-      this.#openLine = true
-      this.#pendingNewline = true
+      const rendered = renderCritiqueCodeTuiMarkdown(rest, this.#color, this.#width())
+      const width = this.#width()
+      const widestLine = Math.max(0, ...stripAnsi(rendered).split('\n').map((line) => visibleWidth(line)))
+      if (widestLine > width) {
+        // A live-rewritten line wider than the terminal wraps, and the
+        // next `\r\x1b[2K` would clear only its last visual row, leaving
+        // ghost lines in scrollback. Flush the tail wrapped instead and
+        // start the stream fresh after it.
+        this.#clearOpenLine()
+        const wrapped = stripAnsi(rendered).split('\n').flatMap((line) => wrapPlain(line, width))
+        this.#write(`${wrapped.join('\n')}\n`)
+        this.#markdown = ''
+        this.#pendingNewline = false
+      } else {
+        this.#clearOpenLine()
+        this.#write(`\r\x1b[2K${rendered}`)
+        this.#openLine = true
+        this.#pendingNewline = true
+      }
     } else if (!this.#tty) {
       this.#pendingNewline = Boolean(rest)
     }
@@ -425,20 +507,21 @@ export class AuthorActivityPrinter {
 
   #live(label: string): void {
     if (!this.#tty) return
+    const repeated = this.#spinning && this.#status === label
     this.#status = label
     if (!this.#spinning) {
       this.#spinning = true
       this.#timer = setInterval(() => this.#tick(), 80)
       this.#timer.unref()
     }
-    this.#tick()
+    if (!repeated) this.#tick()
   }
 
   #commitTrail(): void {
     this.#stopSpinner()
     if (this.#committed) return
     this.#committed = true
-    const items = this.#trail.length > 0 ? this.#trail : this.#status !== 'working' ? [this.#status] : []
+    const items = this.#trail.length > 0 ? this.#trail : this.#operations.map(op => op.label)
     if (items.length === 0) return
     const summary = this.#tty && this.#operations.length ? `${this.#operations.length} operations · /logs for history` : clip(items.join(' · '), this.#width() - 4)
     this.#write(`  ${paint(this.#color, `${TUI_BOLD}${TUI_MUTED}`, '▸')} ${paint(this.#color, TUI_MUTED, summary)}\n`)

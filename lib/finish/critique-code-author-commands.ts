@@ -34,6 +34,7 @@ export type AuthorCommand =
   | { kind: 'watch'; mode: AuthorWatchMode }
   | { kind: 'compare' }
   | { kind: 'commit'; message?: string }
+  | { kind: 'diff'; path?: string }
   | { kind: 'pr' }
   | { kind: 'prs' | 'stats'; json: boolean }
   | { kind: 'pr_work'; number: number }
@@ -58,6 +59,7 @@ export type AuthorCommand =
   | { kind: 'site'; offerCode?: string }
   | { kind: 'slack' }
   | { kind: 'telegram' }
+  | { kind: 'work_connections'; action: 'status' | 'doctor' | 'connect' | 'map' | 'activity' | 'linear_comment_preview' | 'linear_status_preview' | 'slack_post_preview' | 'sentry_issue' | 'vercel_deployment'; provider?: 'linear' | 'sentry' | 'vercel' | 'slack'; team?: string; destination?: string; body?: string; threadTs?: string; issueIdentifier?: string; channel?: string; stateName?: string }
   | { kind: 'exit' }
   | { kind: 'unsupported'; message: string }
 
@@ -88,6 +90,7 @@ export const AUTHOR_PALETTE_ITEMS = [
   { value: '/repair', label: 'Repair', description: 'Verified repair of promoted findings' },
   { value: '/ship', label: 'Ship', description: 'Review, then end if the controller allows' },
   { value: '/commit', label: 'Commit', description: 'Stage and commit from the diff plus review outcome' },
+  { value: '/diff', label: 'Diff', description: 'Show staged and unstaged changes, optionally for one path' },
   { value: '/prs', label: 'PR queue', description: 'Your PRs and incoming review requests in this repository' },
   { value: '/stats', label: 'PR statistics', description: 'Review latency percentiles, PR size and overdue requests' },
   { value: '/pr', label: 'PR', description: 'Push and open a pull request with the review summary' },
@@ -106,7 +109,11 @@ export const AUTHOR_PALETTE_ITEMS = [
   { value: '/theme', label: 'Theme', description: 'Color and compact layout for this TUI' },
   { value: '/alias', label: 'Aliases', description: 'Bind shortcuts to command chains' },
   { value: '/remote', label: 'Remote', description: 'Attach critique.sh/connect via Critique Remote' },
-  { value: '/connect', label: 'Connect website', description: 'Attach critique.sh/connect to this laptop' },
+  { value: '/connections', label: 'Connections', description: 'Show Linear, Sentry, Vercel, and Slack health for this repo' },
+  { value: '/connect linear', label: 'Connect Linear', description: 'Sign in to Linear in the browser and resume this session' },
+  { value: '/connect sentry', label: 'Connect Sentry', description: 'Sign in to Sentry in the browser and resume this session' },
+  { value: '/connect vercel', label: 'Connect Vercel', description: 'Sign in to Vercel in the browser and resume this session' },
+  { value: '/connections doctor', label: 'Connections doctor', description: 'Diagnose Linear, Sentry, or Vercel access, mapping, and a harmless read' },
   { value: '/slack', label: 'Slack', description: 'Attach Slack Socket Mode to this laptop session' },
   { value: '/telegram', label: 'Telegram', description: 'Attach a Telegram bot to this laptop session' },
   { value: '/login', label: 'Login', description: 'Connect Critique Inference in the browser' },
@@ -150,6 +157,7 @@ export function formatAuthorHelp(): string {
     '  /repair      verified repair of promoted findings',
     '  /ship        review, then end if the controller allows',
     '  /commit      stage and commit',
+    '  /diff [path] show staged and unstaged changes',
     '  /pr          push + gh pr create',
     '  /prs         your PRs and incoming reviews; /prs --json for structured output',
     '  /prs work <number>  address feedback on a PR already checked out at its current head',
@@ -163,6 +171,10 @@ export function formatAuthorHelp(): string {
     '  /status /logs /cost /doctor',
     '  /undo /repeat /theme /alias',
     '  /remote      attach critique.sh/connect (Critique Remote). /remote lan for Wi-Fi PIN',
+    '  /connections status|doctor [linear|sentry|vercel]|connect linear|sentry|vercel|map linear TEAM|map sentry PROJECT|map vercel PROJECT|activity',
+    '  /connections comment ISSUE text  preview a Linear comment (execute from CLI with --yes)',
+    '  /connections slack-post CHANNEL text  preview a Slack post; optional thread:TS',
+    '  /connect linear|sentry|vercel  sign in in the browser; this session stays alive',
     '  /connect     attach critique.sh/connect to this laptop (paste the website code)',
     '  /slack       attach Slack Socket Mode; DMs run on this laptop',
     '  /telegram    attach a Telegram bot; chats run on this laptop',
@@ -183,7 +195,7 @@ export function formatAuthorHelp(): string {
 }
 
 function parseReview(lower: string): AuthorCommand | undefined {
-  const slashed = lower.match(/^\/?review(?:\s+(\S+))?(?:\s+(\S+))?$/)
+  const slashed = lower.match(/^\/review(?:\s+(\S+))?(?:\s+(\S+))?$/)
   if (!slashed) return undefined
   const a = slashed[1] ?? ''
   const b = slashed[2] ?? ''
@@ -212,7 +224,7 @@ function parseReview(lower: string): AuthorCommand | undefined {
 }
 
 function parseCritique(trimmed: string): AuthorCommand {
-  const rest = trimmed.replace(/^\/?critique\s*/i, '').trim()
+  const rest = trimmed.replace(/^\/critique\s*/i, '').trim()
   if (!rest) return { kind: 'cli', argv: [] }
   try {
     return { kind: 'cli', argv: tokenizeCliArgv(rest) }
@@ -225,9 +237,9 @@ function parseCritique(trimmed: string): AuthorCommand {
 }
 
 function parseFiles(trimmed: string, lower: string): AuthorCommand {
-  if (lower === '/files' || lower === 'files') return { kind: 'files', action: 'show' }
-  if (lower === '/files clear' || lower === 'files clear') return { kind: 'files', action: 'clear' }
-  const add = trimmed.match(/^\/?files\s+(add|remove)\s+(.+)$/i)
+  if (lower === '/files') return { kind: 'files', action: 'show' }
+  if (lower === '/files clear') return { kind: 'files', action: 'clear' }
+  const add = trimmed.match(/^\/files\s+(add|remove)\s+(.+)$/i)
   if (add) {
     return {
       kind: 'files',
@@ -235,20 +247,20 @@ function parseFiles(trimmed: string, lower: string): AuthorCommand {
       path: add[2]!.trim(),
     }
   }
-  const path = trimmed.replace(/^\/?files\s+/i, '').trim()
+  const path = trimmed.replace(/^\/files\s+/i, '').trim()
   return { kind: 'files', action: 'add', path }
 }
 
 function parseAlias(trimmed: string): AuthorCommand {
-  const rest = trimmed.replace(/^\/?alias\s*/i, '').trim()
+  const rest = trimmed.replace(/^\/alias\s*/i, '').trim()
   if (!rest) return { kind: 'alias' }
-  const eq = rest.match(/^\/?([A-Za-z][\w-]*)=(.+)$/)
+  const eq = rest.match(/^([A-Za-z][\w-]*)=(.+)$/)
   if (!eq) return { kind: 'unsupported', message: 'Use /alias name=/review+/repair. Type /alias to list.' }
   return { kind: 'alias', name: eq[1], expansion: eq[2]!.trim() }
 }
 
 function parseGoal(trimmed: string): AuthorCommand {
-  const rest = trimmed.replace(/^\/?goal\s*/i, '').trim()
+  const rest = trimmed.replace(/^\/goal\s*/i, '').trim()
   if (!rest || rest === 'status') return { kind: 'goal', action: rest === 'status' ? 'status' : 'show' }
   if (rest === 'pause' || rest === 'resume' || rest === 'clear') return { kind: 'goal', action: rest }
   const edit = rest.match(/^edit\s+(.+)$/i)
@@ -256,8 +268,73 @@ function parseGoal(trimmed: string): AuthorCommand {
   return { kind: 'goal', action: 'set', objective: rest }
 }
 
+function parseWorkConnections(lower: string, expanded: string): AuthorCommand | undefined {
+  const providers = new Set(['linear', 'sentry', 'vercel', 'slack'])
+  const providerOf = (value?: string) => (value && providers.has(value) ? value as 'linear' | 'sentry' | 'vercel' | 'slack' : undefined)
+  if (lower === '/connect linear' || lower === '/connect sentry' || lower === '/connect vercel' || lower === '/connect slack') {
+    return { kind: 'work_connections', action: 'connect', provider: providerOf(lower.slice('/connect '.length)) }
+  }
+  if (lower === '/connections' || lower === '/connections status') {
+    return { kind: 'work_connections', action: 'status' }
+  }
+  if (lower === '/connections doctor' || lower.startsWith('/connections doctor ')) {
+    return { kind: 'work_connections', action: 'doctor', provider: providerOf(lower.slice('/connections doctor'.length).trim()) ?? 'linear' }
+  }
+  if (lower === '/connections connect' || lower.startsWith('/connections connect ')) {
+    return { kind: 'work_connections', action: 'connect', provider: providerOf(lower.slice('/connections connect'.length).trim()) ?? 'linear' }
+  }
+  if (lower.startsWith('/connections map ')) {
+    const rest = expanded.slice('/connections map '.length).trim()
+    const parts = rest.split(/\s+/)
+    const provider = providerOf(parts[0]?.toLowerCase()) ?? 'linear'
+    const team = parts[0]?.toLowerCase() === provider ? parts.slice(1).join(' ') : rest
+    return { kind: 'work_connections', action: 'map', provider, ...(team ? { team } : {}) }
+  }
+  if (lower === '/connections activity') return { kind: 'work_connections', action: 'activity' }
+  if (lower.startsWith('/connections sentry ')) {
+    return { kind: 'work_connections', action: 'sentry_issue', provider: 'sentry', team: expanded.slice('/connections sentry '.length).trim() }
+  }
+  if (lower.startsWith('/connections vercel ')) {
+    return { kind: 'work_connections', action: 'vercel_deployment', provider: 'vercel', team: expanded.slice('/connections vercel '.length).trim() }
+  }
+  if (lower.startsWith('/connections comment ')) {
+    const rest = expanded.slice('/connections comment '.length).trim()
+    const [issueIdentifier, ...bodyParts] = rest.split(/\s+/)
+    const body = bodyParts.join(' ')
+    return {
+      kind: 'work_connections',
+      action: 'linear_comment_preview',
+      provider: 'linear',
+      ...(issueIdentifier ? { issueIdentifier, destination: issueIdentifier } : {}),
+      ...(body ? { body } : {}),
+    }
+  }
+  if (lower.startsWith('/connections slack-post ')) {
+    const rest = expanded.slice('/connections slack-post '.length).trim()
+    const parts = rest.split(/\s+/)
+    const channel = parts[0]
+    let threadTs: string | undefined
+    const bodyParts: string[] = []
+    for (const part of parts.slice(1)) {
+      if (part.toLowerCase().startsWith('thread:')) threadTs = part.slice('thread:'.length)
+      else bodyParts.push(part)
+    }
+    const body = bodyParts.join(' ')
+    return {
+      kind: 'work_connections',
+      action: 'slack_post_preview',
+      provider: 'slack',
+      ...(channel ? { channel, destination: channel } : {}),
+      ...(body ? { body } : {}),
+      ...(threadTs ? { threadTs } : {}),
+    }
+  }
+  return undefined
+}
+
 function expandAliases(line: string, aliases: Record<string, string>): string {
   const trimmed = line.trim()
+  if (!trimmed.startsWith('/')) return trimmed
   const key = trimmed.replace(/^\//, '').split(/\s/)[0]?.toLowerCase() ?? ''
   const expansion = aliases[key]
   if (!expansion) return trimmed
@@ -271,31 +348,36 @@ export function parseAuthorCommand(
 ): AuthorCommand | undefined {
   const trimmed = line.trim()
   if (!trimmed) return undefined
+  // Only exact bare `exit`/`quit` are commands; every other unslashed line is
+  // a natural-language prompt, never a command.
+  const bareLower = trimmed.toLowerCase()
+  if (bareLower === 'exit' || bareLower === 'quit') return { kind: 'exit' }
+  if (!trimmed.startsWith('/')) return undefined
   const expanded = expandAliases(trimmed, aliases)
-  if (expanded.includes('+') && (expanded.startsWith('/') || aliases[trimmed.replace(/^\//, '').split(/\s/)[0]?.toLowerCase() ?? ''])) {
+  if (expanded.includes('+') && expanded.startsWith('/')) {
     const parts = expanded.split('+').map((part) => part.trim()).filter(Boolean)
     if (parts.length > 1) {
-      return { kind: 'chain', lines: parts.map((part) => part.startsWith('/') || /^[A-Za-z]/.test(part) ? part : `/${part}`) }
+      return { kind: 'chain', lines: parts.map((part) => part.startsWith('/') ? part : `/${part}`) }
     }
   }
   const lower = expanded.toLowerCase()
   if (lower === '/' || lower === '/commands') return { kind: 'palette' }
-  if (lower === 'help' || lower === '/help') return { kind: 'help' }
-  if (lower === 'exit' || lower === '/exit' || lower === 'quit' || lower === '/quit') return { kind: 'exit' }
-  if (lower === 'done' || lower === '/done') return { kind: 'done' }
-  if (lower === 'ship' || lower === '/ship') return { kind: 'ship' }
-  if (lower === 'repair' || lower === '/repair') return { kind: 'repair' }
-  if (lower === 'voice' || lower === '/voice') return { kind: 'voice', mode: 'once' }
-  if (lower === 'voice on' || lower === '/voice on') return { kind: 'voice', mode: 'on' }
-  if (lower === 'voice off' || lower === '/voice off') return { kind: 'voice', mode: 'off' }
-  if (lower === 'login' || lower === '/login') return { kind: 'settings', start: 'login' }
-  if (lower === 'settings' || lower === '/settings') return { kind: 'settings', start: 'home' }
-  if (lower === 'keys' || lower === '/keys') return { kind: 'settings', start: 'keys' }
-  if (lower === 'models' || lower === '/models' || lower === 'model' || lower === '/model') {
+  if (lower === '/help') return { kind: 'help' }
+  if (lower === '/exit' || lower === '/quit') return { kind: 'exit' }
+  if (lower === '/done') return { kind: 'done' }
+  if (lower === '/ship') return { kind: 'ship' }
+  if (lower === '/repair') return { kind: 'repair' }
+  if (lower === '/voice') return { kind: 'voice', mode: 'once' }
+  if (lower === '/voice on') return { kind: 'voice', mode: 'on' }
+  if (lower === '/voice off') return { kind: 'voice', mode: 'off' }
+  if (lower === '/login') return { kind: 'settings', start: 'login' }
+  if (lower === '/settings') return { kind: 'settings', start: 'home' }
+  if (lower === '/keys') return { kind: 'settings', start: 'keys' }
+  if (lower === '/models' || lower === '/model') {
     return { kind: 'settings', start: 'models' }
   }
   if (lower === '/thinking' || lower.startsWith('/thinking ')) {
-    const rest = expanded.replace(/^\/?thinking\s*/i, '').trim()
+    const rest = expanded.replace(/^\/thinking\s*/i, '').trim()
     const level = parseThinkingLevel(rest || 'medium')
     if (!level) {
       return { kind: 'unsupported', message: 'Use /thinking off|minimal|low|medium|high|xhigh' }
@@ -303,13 +385,13 @@ export function parseAuthorCommand(
     return { kind: 'thinking', level }
   }
   if (lower === '/goal' || lower.startsWith('/goal ')) return parseGoal(expanded)
-  if (lower === 'skills' || lower === '/skills' || lower === 'skill' || lower === '/skill') return { kind: 'skills' }
-  if (lower === '/new' || lower === 'new session') return { kind: 'thread', action: 'new' }
+  if (lower === '/skills' || lower === '/skill') return { kind: 'skills' }
+  if (lower === '/new') return { kind: 'thread', action: 'new' }
   if (lower.startsWith('/new ')) {
     const id = expanded.slice(4).trim()
     return { kind: 'thread', action: 'new', ...(id ? { id } : {}) }
   }
-  if (lower === '/resume' || lower === 'resume') return { kind: 'thread', action: 'resume' }
+  if (lower === '/resume') return { kind: 'thread', action: 'resume' }
   if (lower.startsWith('/resume ')) {
     return { kind: 'thread', action: 'open', id: expanded.slice(8).trim() }
   }
@@ -349,6 +431,8 @@ export function parseAuthorCommand(
   if (lower === '/compare' || lower === 'compare') return { kind: 'compare' }
   if (lower === '/commit' || lower === 'commit') return { kind: 'commit' }
   if (lower.startsWith('/commit ')) return { kind: 'commit', message: expanded.slice(8).trim() }
+  if (lower === '/diff') return { kind: 'diff' }
+  if (lower.startsWith('/diff ')) return { kind: 'diff', path: expanded.slice(6).trim() }
   if (/^\/prs work [1-9]\d{0,8}$/.test(lower)) return { kind: 'pr_work', number: Number(lower.split(' ')[2]) }
   if (/^\/(prs|stats)(?: --json)?$/.test(lower)) return { kind: lower.startsWith('/prs') ? 'prs' : 'stats', json: lower.endsWith(' --json') }
   if (lower === '/pr' || lower === 'pr') return { kind: 'pr' }
@@ -383,6 +467,8 @@ export function parseAuthorCommand(
   if (lower === '/remote' || lower === 'remote') return { kind: 'remote' }
   if (lower === '/remote anywhere' || lower === '/remote --anywhere') return { kind: 'remote', anywhere: true }
   if (lower === '/remote lan' || lower === '/remote --lan') return { kind: 'remote', lan: true }
+  const workConnections = parseWorkConnections(lower, expanded)
+  if (workConnections) return workConnections
   if (lower === '/connect' || lower === 'connect' || lower === '/site' || lower === 'site') return { kind: 'site' }
   if (lower.startsWith('/connect ')) return { kind: 'site', offerCode: expanded.slice(9).trim() }
   if (lower === '/slack' || lower === 'slack') return { kind: 'slack' }

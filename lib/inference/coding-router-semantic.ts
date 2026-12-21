@@ -11,7 +11,7 @@ const AXIS_PROTOTYPES: Record<CodingNeedAxis, string> = {
   fimComplete:
     'Fill in the middle, ghost text, inline autocomplete, complete the next few tokens of an unfinished function or snippet. Low-latency code completion rather than a multi-file implementation. Cursor tab copilot continuation.',
   deepReason:
-    'Architecture, threat model, tenancy isolation, race conditions, deadlocks, formal invariants, root-cause analysis, protocol design, security review of auth, proving correctness, comparing tradeoffs across a system. Hard reasoning over a design, not a one-line edit.',
+    'Threat-model the auth tenancy boundary and prove the isolation invariant. Architecture review, race conditions, deadlocks, formal invariants, root-cause analysis, protocol design, security review of auth, proving correctness, comparing tradeoffs. Hard reasoning over a design, not fill-in-the-middle and not a one-line autocomplete.',
   longContext:
     'Very large prompt: whole files concatenated, long stack traces, multi-file dumps, 80k-1M token context, repository-scale reading, needle in a haystack across a huge transcript.',
   vision:

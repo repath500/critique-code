@@ -6,17 +6,31 @@ import type { CritiqueCodeFinding, CritiqueCodeReviewOutcome } from '@critique/p
 
 import type { CritiqueCodeLocalReviewResult } from './critique-code-local-session.ts'
 import { findingFingerprint, findingMatchesSeverity } from './critique-code-session-ops.ts'
+import { structuralFindingFingerprint } from './review-dismissals.ts'
 
 const CHECKPOINT_FILE = 'review-checkpoint.json'
 const HUMAN_CALLOUT_CLASSES = new Set(['migration', 'dependency', 'documentation'])
 
 export type CritiqueCodeReviewCheckpoint = {
-  schema_version: 'critique.code-review-checkpoint.v1'
+  schema_version: 'critique.code-review-checkpoint.v1' | 'critique.code-review-checkpoint.v2'
   review_run_id: string
   capsule_digest: `sha256:${string}`
+  /** Optional stable comparison key covering depth, focus, intent, and models so switching depth/models never skips review. */
+  comparison_key?: `sha256:${string}`
+  /** Optional git branch name for branch-aware incremental review checkpoints. */
+  branch?: string
+  /** Optional per-file sha256 digests captured at checkpoint time so `/review since` can scope incremental re-reviews. */
+  relevant_file_digests?: Record<string, `sha256:${string}`>
   changed_paths: string[]
   conclusion?: string
   created_at: string
+}
+
+export type CheckpointDelta = {
+  unchanged: boolean
+  incremental_paths: string[]
+  unchanged_paths: string[]
+  reason: 'exact_match' | 'comparison_key_changed' | 'branch_changed' | 'files_changed' | 'no_file_digests'
 }
 
 export type AuthorReviewMode = 'since' | 'all'
@@ -25,17 +39,95 @@ function isDigest(value: unknown): value is `sha256:${string}` {
   return typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value)
 }
 
+function isDigestMap(value: unknown): value is Record<string, `sha256:${string}`> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  for (const [path, digest] of Object.entries(value as Record<string, unknown>)) {
+    if (!path || !isDigest(digest)) return false
+  }
+  return true
+}
+
 function isCheckpoint(value: unknown): value is CritiqueCodeReviewCheckpoint {
   if (!value || typeof value !== 'object') return false
   const row = value as Record<string, unknown>
-  return row.schema_version === 'critique.code-review-checkpoint.v1'
+  return (row.schema_version === 'critique.code-review-checkpoint.v1' || row.schema_version === 'critique.code-review-checkpoint.v2')
     && typeof row.review_run_id === 'string'
     && /^review_[A-Za-z0-9_-]{1,128}$/.test(row.review_run_id)
     && isDigest(row.capsule_digest)
     && Array.isArray(row.changed_paths)
     && row.changed_paths.every((path) => typeof path === 'string')
     && typeof row.created_at === 'string'
+    && (row.comparison_key === undefined || isDigest(row.comparison_key))
+    && (row.branch === undefined || (typeof row.branch === 'string' && row.branch.length <= 256))
+    && (row.relevant_file_digests === undefined || isDigestMap(row.relevant_file_digests))
     && (row.conclusion === undefined || typeof row.conclusion === 'string')
+}
+
+export function computeCheckpointDelta(
+  checkpoint: CritiqueCodeReviewCheckpoint,
+  current: {
+    capsule_digest: `sha256:${string}`
+    comparison_key?: `sha256:${string}`
+    branch?: string
+    changed_paths: readonly string[]
+    relevant_file_digests?: Readonly<Record<string, `sha256:${string}`>>
+  },
+): CheckpointDelta {
+  const uniquePaths = [...new Set(current.changed_paths)].filter(Boolean).sort()
+  if (current.comparison_key && checkpoint.comparison_key && checkpoint.comparison_key !== current.comparison_key) {
+    return {
+      unchanged: false,
+      incremental_paths: uniquePaths,
+      unchanged_paths: [],
+      reason: 'comparison_key_changed',
+    }
+  }
+  if (current.branch && checkpoint.branch && checkpoint.branch !== current.branch) {
+    return {
+      unchanged: false,
+      incremental_paths: uniquePaths,
+      unchanged_paths: [],
+      reason: 'branch_changed',
+    }
+  }
+  if (checkpoint.capsule_digest === current.capsule_digest) {
+    if (current.comparison_key && checkpoint.comparison_key !== current.comparison_key) {
+      return {
+        unchanged: false,
+        incremental_paths: uniquePaths,
+        unchanged_paths: [],
+        reason: 'comparison_key_changed',
+      }
+    }
+    return {
+      unchanged: true,
+      incremental_paths: [],
+      unchanged_paths: uniquePaths,
+      reason: 'exact_match',
+    }
+  }
+  if (!checkpoint.relevant_file_digests || !current.relevant_file_digests) {
+    return {
+      unchanged: false,
+      incremental_paths: uniquePaths,
+      unchanged_paths: [],
+      reason: 'no_file_digests',
+    }
+  }
+  const incremental: string[] = []
+  const unchanged: string[] = []
+  for (const path of uniquePaths) {
+    const prior = checkpoint.relevant_file_digests[path]
+    const now = current.relevant_file_digests[path]
+    if (prior && now && prior === now) unchanged.push(path)
+    else incremental.push(path)
+  }
+  return {
+    unchanged: incremental.length === 0 && Object.keys(checkpoint.relevant_file_digests).length === Object.keys(current.relevant_file_digests).length,
+    incremental_paths: incremental,
+    unchanged_paths: unchanged,
+    reason: 'files_changed',
+  }
 }
 
 async function ensureStoreGitignore(directory: string): Promise<void> {
@@ -77,15 +169,40 @@ export class FileReviewCheckpointStore {
     await rename(temporary, this.#path)
   }
 
-  async matches(capsuleDigest: `sha256:${string}`): Promise<CritiqueCodeReviewCheckpoint | null> {
+  async matches(
+    capsuleDigest: `sha256:${string}`,
+    comparisonKey?: `sha256:${string}`,
+    branch?: string,
+  ): Promise<CritiqueCodeReviewCheckpoint | null> {
     const current = await this.load()
-    return current?.capsule_digest === capsuleDigest ? current : null
+    if (!current || current.capsule_digest !== capsuleDigest) return null
+    if (comparisonKey && current.comparison_key !== comparisonKey) return null
+    if (branch && current.branch && current.branch !== branch) return null
+    return current
+  }
+
+  async deltaFor(current: {
+    capsule_digest: `sha256:${string}`
+    comparison_key?: `sha256:${string}`
+    branch?: string
+    changed_paths: readonly string[]
+    relevant_file_digests?: Readonly<Record<string, `sha256:${string}`>>
+  }): Promise<{ checkpoint: CritiqueCodeReviewCheckpoint; delta: CheckpointDelta } | null> {
+    const checkpoint = await this.load()
+    if (!checkpoint) return null
+    return {
+      checkpoint,
+      delta: computeCheckpointDelta(checkpoint, current),
+    }
   }
 }
 
 export function checkpointFromOutcome(input: {
   outcome: CritiqueCodeReviewOutcome
   capsule_digest: `sha256:${string}`
+  comparison_key?: `sha256:${string}`
+  branch?: string
+  relevant_file_digests?: Readonly<Record<string, `sha256:${string}`>>
   changed_paths: readonly string[]
   created_at: string
 }): CritiqueCodeReviewCheckpoint {
@@ -93,6 +210,11 @@ export function checkpointFromOutcome(input: {
     schema_version: 'critique.code-review-checkpoint.v1',
     review_run_id: input.outcome.route.review_run_id,
     capsule_digest: input.capsule_digest,
+    ...(input.comparison_key ? { comparison_key: input.comparison_key } : {}),
+    ...(input.branch ? { branch: input.branch } : {}),
+    ...(input.relevant_file_digests && Object.keys(input.relevant_file_digests).length > 0
+      ? { relevant_file_digests: { ...input.relevant_file_digests } }
+      : {}),
     changed_paths: [...input.changed_paths],
     ...(input.outcome.report?.conclusion ? { conclusion: input.outcome.report.conclusion } : {}),
     created_at: input.created_at,
@@ -145,6 +267,7 @@ export function formatAuthorReviewStatus(input: {
     lines.push(`Verdict: ${conclusion}`)
     const findings = (report?.findings ?? []).filter((finding) => {
       if (input.suppressed?.has(findingFingerprint(finding))) return false
+      if (input.suppressed?.has(structuralFindingFingerprint(finding))) return false
       return findingMatchesSeverity(finding.severity, input.severity ?? 'all')
     })
     const { agent, human } = splitFindings(findings)

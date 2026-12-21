@@ -102,9 +102,53 @@ function treeFor(rootPid: number, records: readonly ProcessRecord[]): ProcessRec
   return tree
 }
 
-async function sampleProcessTree(rootPid: number): Promise<{ processCount: number; rssBytes: number; cpuTimeMs: number } | undefined> {
+export type ProcessTableRecord = ProcessRecord
+
+/**
+ * Single-flight, short-window cache of the host process table. N governed
+ * checks sampling concurrently share one `ps` spawn per window instead of
+ * spawning N. A snapshot is never older than `window_ms`.
+ */
+export class ProcessTableSampler {
+  readonly #windowMs: number
+  readonly #list: () => Promise<ProcessRecord[]>
+  readonly #now: () => number
+  #cached?: { at: number; records: ProcessRecord[] }
+  #inFlight?: Promise<ProcessRecord[]>
+  #spawns = 0
+
+  constructor(options: { window_ms?: number; list?: () => Promise<ProcessRecord[]>; now?: () => number } = {}) {
+    this.#windowMs = Math.max(0, Math.min(options.window_ms ?? 50, 1_000))
+    this.#list = options.list ?? listProcessRecords
+    this.#now = options.now ?? Date.now
+  }
+
+  /** Number of underlying process-table listings performed. */
+  get spawns(): number { return this.#spawns }
+
+  async snapshot(): Promise<ProcessRecord[]> {
+    if (this.#cached && this.#now() - this.#cached.at < this.#windowMs) return this.#cached.records
+    if (this.#inFlight) return this.#inFlight
+    this.#spawns += 1
+    const pending = this.#list().then((records) => {
+      this.#cached = { at: this.#now(), records }
+      return records
+    }).finally(() => {
+      if (this.#inFlight === pending) this.#inFlight = undefined
+    })
+    this.#inFlight = pending
+    return pending
+  }
+}
+
+const sharedProcessTableSampler = new ProcessTableSampler()
+
+async function sampleProcessTree(
+  rootPid: number,
+  sampler: ProcessTableSampler = sharedProcessTableSampler,
+): Promise<{ processCount: number; rssBytes: number; cpuTimeMs: number } | undefined> {
   try {
-    const tree = treeFor(rootPid, await listProcessRecords())
+    const tree = treeFor(rootPid, await sampler.snapshot())
     if (tree.length === 0) return undefined
     return {
       processCount: tree.length,
@@ -123,6 +167,11 @@ async function sampleProcessTree(rootPid: number): Promise<{ processCount: numbe
  */
 export class PortableWatchdogResourceGovernor implements ResourceGovernor {
   readonly kind = 'portable_watchdog' as const
+  readonly #sampler: ProcessTableSampler
+
+  constructor(options: { sampler?: ProcessTableSampler } = {}) {
+    this.#sampler = options.sampler ?? sharedProcessTableSampler
+  }
 
   attestation(): ResourceGovernorAttestation {
     return {
@@ -137,7 +186,7 @@ export class PortableWatchdogResourceGovernor implements ResourceGovernor {
   }
 
   async inspect(rootPid: number, resources: CheckResourceEnvelope): Promise<CheckExecutionStatus | undefined> {
-    const sample = await sampleProcessTree(rootPid)
+    const sample = await sampleProcessTree(rootPid, this.#sampler)
     if (!sample) return undefined
     return verdictFor(sample, resources)
   }
@@ -217,11 +266,15 @@ export class LinuxCgroupV2ResourceGovernor implements ResourceGovernor {
   }
 
   async inspect(rootPid: number, resources: CheckResourceEnvelope): Promise<CheckExecutionStatus | undefined> {
-    const events = await readCgroupValue(this.#directory, 'memory.events')
+    const [events, pidsText, memoryText, cpuStat] = await Promise.all([
+      readCgroupValue(this.#directory, 'memory.events'),
+      readCgroupValue(this.#directory, 'pids.current'),
+      readCgroupValue(this.#directory, 'memory.current'),
+      readCgroupValue(this.#directory, 'cpu.stat'),
+    ])
     if (events && /(?:^|\n)oom_kill\s+[1-9]/.test(events)) return 'memory_limit'
-    const pids = Number(await readCgroupValue(this.#directory, 'pids.current'))
-    const memory = Number(await readCgroupValue(this.#directory, 'memory.current'))
-    const cpuStat = await readCgroupValue(this.#directory, 'cpu.stat')
+    const pids = Number(pidsText)
+    const memory = Number(memoryText)
     const usage = Number(cpuStat?.match(/^usage_usec\s+(\d+)/m)?.[1])
     const sample = {
       processCount: Number.isFinite(pids) ? pids : 0,
@@ -230,6 +283,13 @@ export class LinuxCgroupV2ResourceGovernor implements ResourceGovernor {
     }
     const fromCgroup = verdictFor(sample, resources)
     if (fromCgroup) return fromCgroup
+    // The cgroup holds the whole process tree, so when its accounting is
+    // readable and populated a `ps` walk adds nothing but a spawn per tick.
+    // Fall back to the portable watchdog only when the cgroup cannot be read
+    // or the process never landed in it.
+    const authoritative = pidsText !== undefined && memoryText !== undefined && cpuStat !== undefined
+      && Number.isFinite(pids) && pids > 0 && Number.isFinite(memory) && Number.isFinite(usage)
+    if (authoritative) return undefined
     return new PortableWatchdogResourceGovernor().inspect(rootPid, resources)
   }
 
@@ -246,5 +306,6 @@ export class LinuxCgroupV2ResourceGovernor implements ResourceGovernor {
 
 /** Selects the strongest Resource Governor the host can actually run. */
 export async function createResourceGovernor(): Promise<ResourceGovernor> {
+  if (process.platform !== 'linux') return new PortableWatchdogResourceGovernor()
   return await LinuxCgroupV2ResourceGovernor.tryCreate() ?? new PortableWatchdogResourceGovernor()
 }

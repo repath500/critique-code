@@ -126,6 +126,8 @@ export type PiProjectedTool = {
   effect: 'read' | 'check' | 'write' | 'may_write'
   input_schema: Readonly<Record<string, unknown>>
   execute(input: unknown): Promise<unknown>
+  /** Pi executionMode override. Default: parallel for `read`, sequential otherwise. */
+  execution_mode?: 'parallel' | 'sequential'
 }
 
 export type PiCheckLedgerEntry = {

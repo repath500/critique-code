@@ -25,13 +25,14 @@ Critique Inference is a hosted model route, but it is optional. CritiqueCode als
 
 ## Build from source
 
-Requirements: Node.js 20.19 or newer and pnpm 10.
+Requirements: Node.js 22.19 or newer for live Pi sessions (Node 20.19 runs `help` and `capabilities`), and pnpm 10.
 
 ```bash
 pnpm install
 pnpm build
 node packages/critique-code/dist/cli.js help
 pnpm test
+pnpm test:package
 ```
 
 For package-level usage and the full command reference, see [the harness README](packages/critique-code/README.md) and [CritiqueCode docs](https://critique.sh/docs/platform/critique-code).

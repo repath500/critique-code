@@ -37,6 +37,45 @@ export function thinkingLevelLabel(level: CritiqueCodeThinkingLevel): string {
   return level.slice(0, 1).toUpperCase() + level.slice(1)
 }
 
+/** Hosted /code slider range. Off and minimal stay available on the API and TTY. */
+export const HOSTED_REASONING_LEVELS = ['low', 'medium', 'high', 'xhigh'] as const
+
+export type HostedReasoningLevel = (typeof HOSTED_REASONING_LEVELS)[number]
+
+const EXTRA_HIGH_REASONING_PREFIXES = ['openai/', 'anthropic/'] as const
+
+export function hostedReasoningLevelsForModel(modelId: string): readonly HostedReasoningLevel[] {
+  const id = modelId.replace(/^openrouter\//, '').trim().toLowerCase()
+  if (EXTRA_HIGH_REASONING_PREFIXES.some((prefix) => id.startsWith(prefix))) {
+    return HOSTED_REASONING_LEVELS
+  }
+  return ['low', 'medium', 'high']
+}
+
+export function clampThinkingLevelForModel(
+  level: CritiqueCodeThinkingLevel,
+  modelId: string,
+): CritiqueCodeThinkingLevel {
+  if (level === 'xhigh' && !hostedReasoningLevelsForModel(modelId).includes('xhigh')) {
+    return 'high'
+  }
+  return level
+}
+
+export function clampHostedReasoningLevel(
+  level: string | undefined,
+  modelId: string,
+): HostedReasoningLevel {
+  const levels = hostedReasoningLevelsForModel(modelId)
+  const parsed = parseThinkingLevel(level)
+  if (parsed && (levels as readonly string[]).includes(parsed)) {
+    return parsed as HostedReasoningLevel
+  }
+  if (parsed === 'xhigh') return 'high'
+  if (parsed === 'off' || parsed === 'minimal') return 'low'
+  return 'medium'
+}
+
 function clipTranscript(text: string, maxChars: number): string {
   const trimmed = text.trim()
   if (trimmed.length <= maxChars) return trimmed

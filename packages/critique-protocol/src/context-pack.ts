@@ -17,6 +17,8 @@ export const contextPackSectionSchema = z.object({
   start_line: z.number().int().positive(),
   end_line: z.number().int().positive(),
   reason: z.enum(['changed_region', 'changed_file', 'caller', 'callee', 'test', 'dependency', 'dependent']),
+  /** Provenance of the candidate selection; absent means heuristic graph walk. */
+  source: z.enum(['heuristic', 'scip', 'bm25', 'semantic']).optional(),
   priority: z.number().int().min(1).max(1_000),
   source_digest: critiqueDigestSchema,
   content: z.string().max(2 * 1_024 * 1_024),

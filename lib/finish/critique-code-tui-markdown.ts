@@ -1,3 +1,5 @@
+import { clipToWidth, splitToWidth, terminalWidth } from './critique-code-tui-width.ts'
+
 const TUI_RESET = '\x1b[0m'
 const TUI_BOLD = '\x1b[1m'
 const TUI_DIM = '\x1b[2m'
@@ -12,14 +14,14 @@ function paint(enabled: boolean, codes: string, text: string): string {
 }
 
 function visibleWidth(text: string): number {
-  return text.replace(/\x1b\[[0-9;]*m/g, '').length
+  return terminalWidth(text)
 }
 
 const FENCE = (index: number) => `\0FENCE${index}\0`
 const SLOT = (index: number) => `\0SLOT${index}\0`
 
 export function renderCritiqueCodeTuiMarkdown(source: string, color: boolean, width = 88): string {
-  const text = source.replace(/\r\n/g, '\n')
+  const text = source.replace(/\r\n/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '')
   if (!text) return ''
   const fences: string[] = []
   const withFences = text.replace(
@@ -33,12 +35,11 @@ export function renderCritiqueCodeTuiMarkdown(source: string, color: boolean, wi
 }
 
 function renderFence(lang: string, code: string, color: boolean, width: number): string {
-  const inner = Math.max(24, Math.min(width, 100) - 4)
-  const label = lang ? ` ${lang} ` : ' code '
+  const inner = Math.max(6, Math.min(width, 120) - 4)
+  const label = clipPlain(lang ? ` ${lang} ` : ' code ', inner - 3)
   const top = `┌─${label}${'─'.repeat(Math.max(2, inner - visibleWidth(label) - 1))}┐`
   const bottom = `└${'─'.repeat(inner)}┘`
-  const body = (code.length > 0 ? code : ' ').split('\n').map((line) => {
-    const clipped = clipPlain(line, inner - 2)
+  const body = code.replace(/\t/g, '    ').split('\n').flatMap(line => splitToWidth(line || ' ', inner - 2)).map((clipped) => {
     return `│ ${clipped}${' '.repeat(Math.max(0, inner - 2 - visibleWidth(clipped)))} │`
   })
   return [paint(color, TUI_MUTED, top), ...body.map((row) => paint(color, TUI_FG, row)), paint(color, TUI_MUTED, bottom)].join('\n')
@@ -153,9 +154,7 @@ function renderInlinePlain(text: string): string {
 }
 
 function clipPlain(text: string, max: number): string {
-  if (text.length <= max) return text
-  if (max <= 1) return '…'
-  return `${text.slice(0, max - 1)}…`
+  return clipToWidth(text, max)
 }
 
 /** Flush closed fences and complete lines; keep an unfinished line or open fence. */

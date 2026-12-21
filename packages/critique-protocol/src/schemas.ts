@@ -2,8 +2,12 @@ import { z } from 'zod'
 
 import {
   FINISH_COMMAND_SCHEMA_VERSION,
+  FINISH_MAX_INLINE_PATCH_CHARS,
+  FINISH_MAX_ISSUES,
+  FINISH_MAX_SUSPECTED_ISSUES,
   FINISH_PROOF_SCHEMA_VERSION,
   FINISH_RESULT_SCHEMA_VERSION,
+  FINISH_RESULT_V2_SCHEMA_VERSION,
   REPAIR_PACKAGE_SCHEMA_VERSION,
 } from './constants.js'
 
@@ -108,6 +112,116 @@ export const finishIssueSchema = z.object({
   repair_state: z.enum(['not_requested', 'package_ready', 'applied', 'unresolved']),
 })
 
+/** One severity vocabulary shared by text, markdown, SARIF and JSON output. */
+export const finishSeveritySchema = z.enum(['critical', 'high', 'medium', 'low'])
+export type FinishSeverity = z.infer<typeof finishSeveritySchema>
+
+export const issueLocationSchema = z.object({
+  file: z.string().trim().min(1).max(1_000),
+  start_line: z.number().int().positive().optional(),
+  end_line: z.number().int().positive().optional(),
+  symbol: z.string().trim().min(1).max(500).optional(),
+})
+
+export const verificationStatusSchema = z.enum(['proven', 'corroborated', 'suspected', 'refuted'])
+export type VerificationStatus = z.infer<typeof verificationStatusSchema>
+
+const verificationCommandSchema = z.object({
+  command: boundedText(2_000),
+  exit_code: z.number().int(),
+  duration_ms: z.number().int().nonnegative(),
+  output_digest: digestSchema,
+})
+
+export const issueVerificationSchema = z.object({
+  status: verificationStatusSchema,
+  method: boundedText(1_000),
+  commands: z.array(verificationCommandSchema).max(50).default([]),
+  summary: z.string().trim().max(2_000),
+})
+
+export const suggestedPatchSchema = z.object({
+  unified_diff: z.string().trim().min(1).max(FINISH_MAX_INLINE_PATCH_CHARS),
+  artifact_id: artifactIdSchema.optional(),
+})
+
+/**
+ * finish.v2 issue: v1 fields plus severity (computed once in the
+ * orchestrator), inline locations, verification outcome, a bounded inline
+ * patch, a rewording-stable fingerprint, and the recommended next action.
+ * `confidence` stays model-reported and uncalibrated; consumers must say so.
+ */
+export const finishIssueV2Schema = finishIssueSchema.extend({
+  severity: finishSeveritySchema,
+  locations: z.array(issueLocationSchema).max(20).default([]),
+  verification: issueVerificationSchema,
+  suggested_patch: suggestedPatchSchema.optional(),
+  fingerprint: z.string().regex(/^fp_[a-f0-9]{24}$/),
+  next_action: boundedText(1_000),
+  confidence_basis: z.literal('model_reported_uncalibrated'),
+})
+
+export type IssueLocation = z.infer<typeof issueLocationSchema>
+export type IssueVerification = z.infer<typeof issueVerificationSchema>
+export type SuggestedPatch = z.infer<typeof suggestedPatchSchema>
+export type FinishIssueV2 = z.infer<typeof finishIssueV2Schema>
+
+/**
+ * The single severity derivation for every renderer. A severity already
+ * computed by the orchestrator (v2) always wins; v1 issues derive from
+ * evidence level + confidence.
+ */
+export function severityFor(issue: {
+  evidence_level: z.infer<typeof evidenceLevelSchema>
+  confidence: number
+  severity?: FinishSeverity
+}): FinishSeverity {
+  if (issue.severity) return issue.severity
+  const strong = issue.evidence_level === 'counterfactual' || issue.evidence_level === 'executable_reproduction'
+  if (strong && issue.confidence >= 0.9) return 'critical'
+  if (issue.evidence_level === 'inspection_only') return issue.confidence >= 0.8 ? 'medium' : 'low'
+  return issue.confidence >= 0.7 ? 'high' : 'medium'
+}
+
+export function normalizeCriterion(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ').slice(0, 240)
+}
+
+// Three seeded FNV-1a rounds rendered as 24 hex chars; deterministic across
+// runtimes (no Node crypto dependency in the protocol package).
+function fingerprintDigest(input: string): string {
+  let out = ''
+  for (const seed of [0x811c9dc5, 0x01000193, 0x9e3779b1]) {
+    let hash = seed >>> 0
+    for (let index = 0; index < input.length; index += 1) {
+      hash ^= input.charCodeAt(index)
+      hash = Math.imul(hash, 0x01000193) >>> 0
+    }
+    out += hash.toString(16).padStart(8, '0')
+  }
+  return out
+}
+
+/**
+ * Stable finding identity: normalised violated criterion + primary location
+ * (file, start line) + symbol. Unlike `id`, it survives reworded titles, so
+ * dismissals keyed by fingerprint do not resurrect after a rewording.
+ */
+export function fingerprintFor(input: {
+  violated_criterion: string
+  locations?: readonly IssueLocation[]
+  allowed_paths?: readonly string[]
+}): string {
+  const primary = input.locations?.[0]
+  const identity = JSON.stringify({
+    criterion: normalizeCriterion(input.violated_criterion),
+    file: primary?.file ?? [...(input.allowed_paths ?? [])].sort()[0] ?? '',
+    line: primary?.start_line ?? null,
+    symbol: primary?.symbol?.trim().toLowerCase() ?? '',
+  })
+  return `fp_${fingerprintDigest(identity)}`
+}
+
 export const finishUsageSchema = z.object({
   seconds: z.number().int().nonnegative(),
   /** Exact model identifier reported by the executing runtime when known. */
@@ -120,7 +234,9 @@ export const finishUsageSchema = z.object({
   critique_checks: z.number().int().nonnegative().default(0),
   critique_check_cost_cents: z.number().int().nonnegative().default(0),
   /** The model charge is deliberately separate from the Critique check fee. */
-  model_billing: z.enum(['customer_runtime', 'critique_cloud', 'critique_managed', 'unknown']).default('unknown'),
+  model_billing: z.enum(['customer_runtime', 'critique_cloud', 'critique_managed', 'unknown', 'unknown_subscription']).default('unknown'),
+  /** How cost_cents should be read; subscription-backed runs report unknown cost, never a fake 0. */
+  cost_basis: z.enum(['reported', 'unknown_subscription']).optional(),
   model_input_tokens: z.number().int().nonnegative().optional(),
   model_output_tokens: z.number().int().nonnegative().optional(),
 })
@@ -145,7 +261,7 @@ export const finishResultSchema = z
     state: finishStateSchema,
     outcome: finishOutcomeSchema.nullable(),
     summary: z.string().trim().max(2_000),
-    issues: z.array(finishIssueSchema).max(10).default([]),
+    issues: z.array(finishIssueSchema).max(FINISH_MAX_ISSUES).default([]),
     patch_artifact: artifactIdSchema.nullable().default(null),
     proof_artifact: artifactIdSchema.nullable().default(null),
     repair_package_artifact: artifactIdSchema.nullable().default(null),
@@ -193,6 +309,83 @@ export const finishResultSchema = z
       })
     }
   })
+
+/**
+ * finish.v2 result. Same terminal-state invariants as v1 (enforced by
+ * parse-time reuse of the v1 shape through `finishResultSchema` checks in
+ * producers), plus v2 issues and a separately capped suspected list:
+ * findings the reviewer reported but Critique could not corroborate.
+ * Those were silently dropped under v1; v2 keeps them visible.
+ */
+export const finishResultV2Schema = z.object({
+  schema_version: z.literal(FINISH_RESULT_V2_SCHEMA_VERSION),
+  run_id: z.string().regex(/^fin_[A-Za-z0-9_-]+$/),
+  state: finishStateSchema,
+  outcome: finishOutcomeSchema.nullable(),
+  summary: z.string().trim().max(2_000),
+  issues: z.array(finishIssueV2Schema).max(FINISH_MAX_ISSUES).default([]),
+  suspected_issues: z.array(finishIssueV2Schema).max(FINISH_MAX_SUSPECTED_ISSUES).default([]),
+  patch_artifact: artifactIdSchema.nullable().default(null),
+  proof_artifact: artifactIdSchema.nullable().default(null),
+  repair_package_artifact: artifactIdSchema.nullable().default(null),
+  changed_paths: z.array(z.string().min(1)).max(1_000).default([]),
+  applied: z.boolean().default(false),
+  resume_token: z.string().min(24).nullable().default(null),
+  limitations: z.array(finishLimitationSchema).max(20).default([]),
+  usage: finishUsageSchema,
+})
+
+export type FinishResultV2 = z.infer<typeof finishResultV2Schema>
+
+/**
+ * Best-effort v1 → v2 issue conversion for paths that only have a v1 issue
+ * (failure results, deterministic recheck of stored runs). Verification
+ * defaults to `suspected` because no fresh corroboration happened here.
+ */
+export function toFinishIssueV2(
+  issue: FinishIssue,
+  extra?: {
+    locations?: IssueLocation[]
+    verification?: IssueVerification
+    suggested_patch?: SuggestedPatch
+    next_action?: string
+    allowed_paths?: string[]
+  },
+): FinishIssueV2 {
+  const locations = extra?.locations ?? []
+  return {
+    ...issue,
+    severity: severityFor(issue),
+    locations,
+    verification: extra?.verification ?? {
+      status: 'suspected',
+      method: 'converted_from_finish_v1',
+      commands: [],
+      summary: issue.impact,
+    },
+    ...(extra?.suggested_patch ? { suggested_patch: extra.suggested_patch } : {}),
+    fingerprint: fingerprintFor({
+      violated_criterion: issue.violated_criterion,
+      locations,
+      allowed_paths: extra?.allowed_paths,
+    }),
+    next_action: extra?.next_action ?? 'Review this finding against the current tree.',
+    confidence_basis: 'model_reported_uncalibrated',
+  }
+}
+
+export function toFinishResultV2(
+  result: FinishResult,
+  issues: FinishIssueV2[],
+  suspectedIssues: FinishIssueV2[] = [],
+): FinishResultV2 {
+  return finishResultV2Schema.parse({
+    ...result,
+    schema_version: FINISH_RESULT_V2_SCHEMA_VERSION,
+    issues,
+    suspected_issues: suspectedIssues,
+  })
+}
 
 export const commandEvidenceSchema = z.object({
   command: boundedText(2_000),

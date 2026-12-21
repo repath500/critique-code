@@ -4,6 +4,9 @@ import {
   CRITIQUE_CODE_THINKING_LEVELS,
   thinkingLevelLabel,
 } from './critique-code-thinking.ts'
+import { humanizeCritiqueCodeWebError } from './critique-code-errors.ts'
+
+export { humanizeCritiqueCodeWebError }
 
 function escapeHtml(value: string): string {
   return value
@@ -13,55 +16,34 @@ function escapeHtml(value: string): string {
     .replace(/"/g, "&quot;")
 }
 
-function parseEmbeddedJsonObject(text: string): { message?: string; type?: string; code?: string } | null {
-  const start = text.indexOf("{")
-  const end = text.lastIndexOf("}")
-  if (start < 0 || end <= start) return null
-  try {
-    const parsed = JSON.parse(text.slice(start, end + 1)) as Record<string, unknown>
-    return {
-      message: typeof parsed.message === "string" ? parsed.message : undefined,
-      type: typeof parsed.type === "string" ? parsed.type : undefined,
-      code: typeof parsed.code === "string" ? parsed.code : undefined,
+/** Cache-read tokens from a usage row, tolerating provider naming variants. */
+export function cacheReadTokensFrom(row: unknown): number {
+  if (!row || typeof row !== 'object') return 0
+  const record = row as Record<string, unknown>
+  const nested = record.usage && typeof record.usage === 'object' ? record.usage as Record<string, unknown> : undefined
+  for (const source of [record, nested]) {
+    if (!source) continue
+    for (const key of ['cache_read_tokens', 'cachedInputTokens', 'cached_input_tokens', 'cacheReadInputTokens', 'cacheRead', 'cache_read_input_tokens']) {
+      const value = Number(source[key])
+      if (Number.isFinite(value) && value > 0) return value
     }
-  } catch {
-    return null
   }
+  return 0
 }
 
-export function humanizeCritiqueCodeWebError(text: string): string {
-  const raw = text.replace(/\u001b\[[0-9;]*m/g, "").trim()
-  const missing = raw.match(/No API key found for ([a-z0-9._-]+)/i)
-  if (missing) {
-    const provider = missing[1]?.replace(/\.+$/, "") || "this provider"
-    return `No API key for ${provider}. Open Settings → Connections, add the provider key, then retry.`
-  }
-  if (!raw || /^session failed$/i.test(raw) || /^the model stopped with an error\.?$/i.test(raw)) {
-    return 'The model call failed. If this machine already approved CritiqueCode, send the prompt again. Otherwise run /login once — the machine key is stored and reused.'
-  }
-  const embedded = parseEmbeddedJsonObject(raw)
-  const detail = `${raw}\n${embedded?.message ?? ""}\n${embedded?.code ?? ""}\n${embedded?.type ?? ""}`
-  if (/request cap reached/i.test(detail)) {
-    return "Inference's request limit was reached. Increase or remove the daily request cap in Account → Inference API, or retry after it resets."
-  }
-  if (/spend cap reached/i.test(detail)) {
-    return "Inference's spend limit was reached. Increase or remove the spend cap in Account → Inference API, or add credits and retry."
-  }
-  if (embedded?.code === "spend_cap") {
-    return "Inference rejected this request because an account limit was reached. Check your balance and limits in Account → Inference API, then retry."
-  }
-  if (/Inference API is disabled/i.test(detail)) {
-    return "Inference API is disabled on this account. Enable it at https://critique.sh/settings/connections."
-  }
-  if (/insufficient_quota|insufficient_credits/i.test(detail)) {
-    return "Credits ran out. Add credits, then send the prompt again."
-  }
-  return raw
-    .replace(/(?:file:\/\/)?\S+\.vendor\/node_modules\S+/g, "")
-    .replace(/https?:\/\/\S+\/node_modules\/\S+/g, "")
-    .replace(/\n[ \t]*\n[ \t]*\n+/g, "\n\n")
-    .trim()
-    .slice(0, 1_200)
+/**
+ * Subtle cache-hit label, e.g. `82% cached`. The ratio follows the repo
+ * convention: cache-read tokens over input-side tokens (input + cache-read).
+ */
+export function cacheHitLabel(inputTokens: number, cacheReadTokens: number, ratio?: number): string {
+  const cache = Math.max(0, Number(cacheReadTokens) || 0)
+  if (!(cache > 0)) return ''
+  const input = Math.max(0, Number(inputTokens) || 0)
+  const value = typeof ratio === 'number' && Number.isFinite(ratio) && ratio > 0
+    ? Math.min(1, ratio)
+    : cache / (input + cache)
+  if (!(value > 0)) return ''
+  return `${Math.round(value * 100)}% cached`
 }
 
 export function critiqueCodePairPage(input: {
@@ -95,28 +77,57 @@ button { height:44px; border:0; border-radius:10px; background:var(--accent); co
 <body>
 <form id="pair">
   <h1>Pair this phone</h1>
-  <p><span class="dot"></span>The agent is <strong>${name}</strong> on this laptop. Enter the PIN from the terminal. Nothing runs in Critique Cloud.</p>
+  <p><span class="dot"></span>The agent is <strong>${name}</strong> on this laptop. Enter the 6-digit PIN from your terminal. Nothing runs in Critique Cloud.</p>
   <p><code>${listen}</code></p>
-  <input id="pin" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="000 000" autofocus>
-  <button type="submit">Open session</button>
+  <input id="pin" inputmode="numeric" pattern="[0-9 ]*" autocomplete="one-time-code" maxlength="7" placeholder="000 000" autofocus>
+  <button id="submit" type="submit">Open session</button>
   <p class="error" id="error"></p>
 </form>
 <script>
-document.getElementById("pair").addEventListener("submit", async function (event) {
-  event.preventDefault();
-  var error = document.getElementById("error");
-  error.textContent = "";
-  var response = await fetch("/api/pair", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ pin: document.getElementById("pin").value }),
-  });
-  var body = await response.json().catch(function () { return {}; });
-  if (!response.ok) {
-    error.textContent = body.error === "bad pairing pin" ? "That PIN does not match the terminal." : "Pairing failed.";
+var pinInput = document.getElementById("pin");
+var submitBtn = document.getElementById("submit");
+var error = document.getElementById("error");
+var submitting = false;
+async function submitPin() {
+  if (submitting) return;
+  var digits = pinInput.value.replace(/\\D/g, "");
+  if (digits.length !== 6) {
+    error.textContent = "Enter all 6 digits from your terminal.";
     return;
   }
-  location.replace(body.url || "/");
+  submitting = true;
+  submitBtn.disabled = true;
+  submitBtn.textContent = "Connecting…";
+  error.textContent = "";
+  try {
+    var response = await fetch("/api/pair", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pin: digits }),
+    });
+    var body = await response.json().catch(function () { return {}; });
+    if (!response.ok) {
+      error.textContent = body.error === "bad pairing pin" ? "That PIN does not match the terminal." : "Pairing failed.";
+      pinInput.select();
+      return;
+    }
+    location.replace(body.url || "/");
+  } catch (e) {
+    error.textContent = "Could not reach your laptop. Check that both devices are on the same network.";
+  } finally {
+    submitting = false;
+    submitBtn.disabled = false;
+    submitBtn.textContent = "Open session";
+  }
+}
+pinInput.addEventListener("input", function () {
+  var digits = pinInput.value.replace(/\\D/g, "").slice(0, 6);
+  pinInput.value = digits.length > 3 ? digits.slice(0, 3) + " " + digits.slice(3) : digits;
+  if (digits.length === 6) void submitPin();
+});
+document.getElementById("pair").addEventListener("submit", function (event) {
+  event.preventDefault();
+  void submitPin();
 });
 </script>
 </body>
@@ -440,7 +451,7 @@ main{min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:sta
 
 /* settings */
 .settings-card{width:min(980px,96vw)!important;height:min(720px,92vh);max-height:92vh!important;padding:0!important;overflow:hidden!important;display:grid;grid-template-columns:190px minmax(0,1fr);background:var(--menu)!important}.settings-nav{border-right:1px solid var(--line);padding:13px 9px;display:flex;flex-direction:column;gap:3px;min-height:0}.settings-nav-head{display:flex;align-items:center;justify-content:space-between;padding:4px 7px 12px}.settings-nav-head b{font-size:13px}.settings-nav button[data-settings-tab]{height:33px;border:0;background:transparent;color:var(--muted);border-radius:8px;text-align:left;padding:0 9px;font-size:11.5px}.settings-nav button[data-settings-tab]:hover,.settings-nav button[data-settings-tab].on{background:var(--hover);color:var(--fg)}.settings-close{width:28px;height:28px;border:0;background:transparent;color:var(--muted);border-radius:7px}.settings-close:hover{background:var(--hover);color:var(--fg)}.settings-content{min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;padding:24px 26px 34px}.settings-panel{display:none;max-width:720px}.settings-panel.on{display:block}.settings-panel h2{margin:0 0 4px;font-size:18px;letter-spacing:-.03em}.settings-panel>.sub{margin:0 0 22px;color:var(--muted);font-size:12px;line-height:1.5}.setting-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:24px;align-items:center;padding:13px 0;border-top:1px solid var(--line)}.setting-copy b{display:block;font-size:12.5px;font-weight:580;margin-bottom:3px}.setting-copy span{display:block;color:var(--muted);font-size:11.5px;line-height:1.45}.setting-control{min-width:190px;display:flex;justify-content:flex-end}.setting-control .pick-menu{bottom:auto;top:36px;right:0;left:auto;max-height:300px;overflow:auto;overscroll-behavior:contain}.setting-control .pick-open{border-color:var(--line);background:var(--wash);min-width:180px;justify-content:space-between}.setting-control input[type=password]{width:240px;height:34px;background:var(--inset);border:1px solid var(--line);border-radius:8px;padding:0 9px}.settings-note{border:1px solid var(--line);background:var(--wash);border-radius:9px;padding:10px 11px;color:var(--muted);font-size:11.5px;line-height:1.5}.settings-note.warn{border-color:rgba(224,170,67,.22);background:rgba(224,170,67,.045)}
-.usage-cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:14px 0 18px}.usage-card{border:1px solid var(--line);border-radius:10px;padding:10px;background:var(--wash)}.usage-card span{display:block;color:var(--faint);font-size:9.5px;text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px}.usage-card b{font:600 17px ui-monospace,Menlo,monospace;color:var(--fg)}.usage-chart{height:180px;border:1px solid var(--line);border-radius:10px;background:var(--code);padding:9px;margin-bottom:16px}.usage-chart svg{display:block;width:100%;height:100%;overflow:visible;color:var(--muted)}.usage-empty{height:100%;display:grid;place-items:center;color:var(--faint);font-size:11px}.breakdown{display:grid;gap:7px;margin:8px 0 20px}.break-row{display:grid;grid-template-columns:120px minmax(0,1fr) 90px;gap:9px;align-items:center;font-size:10.5px;color:var(--muted)}.break-track{height:6px;background:var(--chip);border-radius:999px;overflow:hidden}.break-fill{height:100%;background:var(--muted);border-radius:999px}.break-val{text-align:right;font:10.5px ui-monospace,Menlo,monospace;color:var(--faint)}
+.usage-cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:14px 0 18px}.usage-card{border:1px solid var(--line);border-radius:10px;padding:10px;background:var(--wash)}.usage-card span{display:block;color:var(--faint);font-size:9.5px;text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px}.usage-card .usage-cache{display:inline;color:var(--faint);font:400 11px ui-monospace,Menlo,monospace;margin-left:6px;text-transform:none;letter-spacing:0}.usage-card b{font:600 17px ui-monospace,Menlo,monospace;color:var(--fg)}.usage-chart{height:180px;border:1px solid var(--line);border-radius:10px;background:var(--code);padding:9px;margin-bottom:16px}.usage-chart svg{display:block;width:100%;height:100%;overflow:visible;color:var(--muted)}.usage-empty{height:100%;display:grid;place-items:center;color:var(--faint);font-size:11px}.breakdown{display:grid;gap:7px;margin:8px 0 20px}.break-row{display:grid;grid-template-columns:120px minmax(0,1fr) 90px;gap:9px;align-items:center;font-size:10.5px;color:var(--muted)}.break-track{height:6px;background:var(--chip);border-radius:999px;overflow:hidden}.break-fill{height:100%;background:var(--muted);border-radius:999px}.break-val{text-align:right;font:10.5px ui-monospace,Menlo,monospace;color:var(--faint)}
 .skill-list{display:grid;gap:7px}.skill-row{border:1px solid var(--line);border-radius:9px;padding:10px 11px;background:var(--wash)}.skill-head{display:flex;align-items:center;gap:8px;margin-bottom:4px}.skill-head b{font-size:12px}.skill-source{padding:2px 6px;border-radius:999px;background:var(--chip);color:var(--faint);font-size:9.5px}.skill-desc{color:var(--muted);font-size:11.5px;line-height:1.45}.skill-origin{margin-top:5px;color:var(--faint);font:9.5px ui-monospace,Menlo,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.audit-list{display:grid;gap:5px}.audit-row{display:grid;grid-template-columns:120px 90px minmax(0,1fr);gap:8px;padding:7px 0;border-top:1px solid var(--line);color:var(--muted);font-size:10.5px}.audit-row code{color:var(--mono);font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .connection-list{display:grid;gap:7px}.connection-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px;align-items:center;padding:11px 12px;border:1px solid var(--line);border-radius:10px;background:var(--wash)}.connection-row.active{border-color:rgba(143,183,255,.3);background:rgba(143,183,255,.045)}.connection-copy{min-width:0;display:grid;gap:3px}.connection-title{display:flex;align-items:center;gap:7px}.connection-title b{font-size:12.5px;font-weight:580}.connection-state{padding:2px 6px;border-radius:999px;background:var(--chip);color:var(--faint);font-size:9px;text-transform:uppercase;letter-spacing:.05em}.connection-state.ok{color:var(--green);background:rgba(85,216,140,.08)}.connection-state.active{color:var(--blue);background:rgba(143,183,255,.09)}.connection-meta{color:var(--faint);font:10px ui-monospace,Menlo,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.connection-row button,.connection-editor button{height:30px;border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--muted);padding:0 9px;font-size:10.5px}.connection-row button:hover,.connection-editor button:hover{color:var(--fg);border-color:var(--line-strong)}.connection-editor{margin-top:10px;padding:13px;border:1px solid var(--line-strong);border-radius:10px;background:var(--inset)}.connection-editor[hidden]{display:none}.connection-editor h3{margin:0 0 4px;font-size:13px}.connection-editor p{margin:0 0 10px;color:var(--muted);font-size:11px;line-height:1.45}.connection-editor label{display:grid;gap:5px;margin:9px 0;color:var(--muted);font-size:10.5px}.connection-editor input{width:100%;height:34px;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:0 9px;color:var(--fg);outline:0}.connection-editor .modal-actions{margin-top:10px}.connection-editor .danger{margin-right:auto;color:var(--red)}
 #mode,#autonomy,#thinking,#review-depth,#review-lens,#term-timeout,#studio-author,#studio-review{position:absolute;opacity:0;pointer-events:none;width:0;height:0}.hidden-config{display:none!important}
@@ -652,7 +663,7 @@ button:focus-visible,summary:focus-visible{outline:2px solid var(--muted);outlin
   </aside>
 </div>
 
-<div id="modal"><div class="dialog"><h3>Run this command?</h3><div class="purpose" id="exec-purpose"></div><div class="preview" id="exec-preview"></div><div class="modal-actions"><button type="button" class="deny" id="deny">Deny</button><button type="button" id="always-session">Approve for session</button><button type="button" id="always">Always approve</button><button type="button" id="approve">Approve once</button></div></div></div>
+<div id="modal"><div class="dialog"><h3>Run this command?</h3><div class="purpose" id="exec-purpose"></div><div class="preview" id="exec-preview"></div><div class="modal-actions"><button type="button" class="deny" id="deny">Deny</button><button type="button" id="always-prefix">Allow prefix</button><button type="button" id="always-session">Approve for session</button><button type="button" id="always">Always approve</button><button type="button" id="approve">Approve once</button></div></div></div>
 
 <div class="palette" id="palette"><input id="palette-q" placeholder="Commands and skills…" autocomplete="off"><div id="palette-list"></div></div>
 
@@ -696,7 +707,7 @@ button:focus-visible,summary:focus-visible{outline:2px solid var(--muted);outlin
 
     <section class="settings-panel" data-settings-panel="usage">
       <h2>Usage</h2><p class="sub">Token and cost usage for this loaded chat, plus server-side phase/model totals when available.</p>
-      <div class="usage-cards"><div class="usage-card"><span>Input</span><b id="usage-input">0</b></div><div class="usage-card"><span>Output</span><b id="usage-output">0</b></div><div class="usage-card"><span>Reasoning</span><b id="usage-reason">0</b></div><div class="usage-card"><span>Cost</span><b id="usage-cost">$0.00</b></div></div>
+      <div class="usage-cards"><div class="usage-card"><span>Input</span><b id="usage-input">0</b><span class="usage-cache" id="usage-cache"></span></div><div class="usage-card"><span>Output</span><b id="usage-output">0</b></div><div class="usage-card"><span>Reasoning</span><b id="usage-reason">0</b></div><div class="usage-card"><span>Cost</span><b id="usage-cost">$0.00</b></div></div>
       <div class="usage-chart" id="usage-chart"><div class="usage-empty">Usage appears here as model calls complete.</div></div>
       <h3>By phase</h3><div class="breakdown" id="usage-phase"></div>
       <h3>By model</h3><div class="breakdown" id="usage-model"></div>
@@ -779,6 +790,9 @@ window.CRITIQUE_CODE_TOKEN = "__CRITIQUE_CODE_TOKEN__";
   var tokensIn = 0;
   var tokensOut = 0;
   var tokensReason = 0;
+  var tokensCache = 0;
+  var lastCache = 0;
+  var snapshotCache = 0;
   var contextUsed = 0;
   var lastInput = 0;
   var lastOutput = 0;
@@ -847,6 +861,7 @@ window.CRITIQUE_CODE_TOKEN = "__CRITIQUE_CODE_TOKEN__";
   var replyFrame = null;
   var dirtyReplies = new Set();
   var pendingExecId = null;
+  var pendingExecDigest = null;
   var es = null;
   var reconnectTimer = null;
 
@@ -1316,7 +1331,7 @@ window.CRITIQUE_CODE_TOKEN = "__CRITIQUE_CODE_TOKEN__";
     renderQueue();
   }
 
-  function dispatchPrompt(text, images) {
+  function dispatchPrompt(text, images, steer) {
     var payloadImages = images || [];
     var normalized = text.trim().toLowerCase();
     if (normalized === "/resume" || normalized === "resume") {
@@ -1332,6 +1347,7 @@ window.CRITIQUE_CODE_TOKEN = "__CRITIQUE_CODE_TOKEN__";
     var isCmd = text.charAt(0) === "/";
     api("POST", isCmd ? "/api/command" : "/api/prompt", {
       text: text,
+      steer: steer === true && !isCmd ? true : undefined,
       refs: refs,
       mentions: sessionMentions.map(function (item) { return { kind: "session", id: item.id }; }),
       images: payloadImages.map(function (item) { return { name: item.name, mimeType: item.mimeType, data: item.data }; })
@@ -1354,8 +1370,8 @@ window.CRITIQUE_CODE_TOKEN = "__CRITIQUE_CODE_TOKEN__";
     var next = promptQueue.shift();
     renderQueue();
     if (next) {
-      if (typeof next === "string") dispatchPrompt(next, []);
-      else dispatchPrompt(next.text || "", next.images || []);
+      if (typeof next === "string") dispatchPrompt(next, [], !!steerNow && busy);
+      else dispatchPrompt(next.text || "", next.images || [], !!steerNow && busy);
     }
   }
 
@@ -1385,22 +1401,32 @@ window.CRITIQUE_CODE_TOKEN = "__CRITIQUE_CODE_TOKEN__";
     if (!id) return;
     var name = title || "this chat";
     if (!window.confirm("Delete " + name + "? This cannot be undone.")) return;
-    var path = "/api/sessions/" + encodeURIComponent(id);
-    api("DELETE", path).then(function (res) {
-      if (res.ok) return res;
-      if (res.status !== 404 && res.status !== 405) return res;
-      return api("POST", "/api/sessions/delete", { id: id });
-    }).then(function (res) {
-      if (!res || !res.ok) {
-        if (!res) return;
-        return readError(res, "Session deletion is not available in this build.").then(function (msg) { addBlock("alert", msg); });
+    function applyDeleted(body) {
+      if (!body || !Array.isArray(body.sessions)) return false;
+      var nextActiveId = body.activeId || activeSessionId;
+      renderSessions(body.sessions, nextActiveId);
+      var active = body.sessions.find(function (item) { return item.id === nextActiveId; });
+      if (active) setSessionTitle(active.title);
+      return true;
+    }
+    function handleDeleted(res) {
+      if (!res.ok) {
+        return readError(res, "Could not delete that chat.").then(function (msg) { addBlock("alert", msg); });
       }
-      return api("GET", "/api/snapshot").then(function (fresh) {
-        if (!fresh.ok) return;
-        return fresh.json().then(function (body) {
-          if (body.sessions) renderSessions(body.sessions, body.session_id || body.id || activeSessionId);
+      return res.json().catch(function () { return {}; }).then(function (body) {
+        if (body && applyDeleted(body)) return;
+        if (body && (body.deletedId || body.activeId)) return;
+        return api("GET", "/api/snapshot").then(function (fresh) {
+          if (!fresh.ok) return;
+          return fresh.json().then(function (snap) {
+            if (snap.sessions) renderSessions(snap.sessions, snap.activeId || snap.active_session_id || snap.session_id || snap.id || activeSessionId);
+          });
         });
       });
+    }
+    api("DELETE", "/api/sessions/" + encodeURIComponent(id)).then(function (res) {
+      if (res.ok || (res.status !== 404 && res.status !== 405)) return handleDeleted(res);
+      return api("POST", "/api/sessions/delete", { id: id }).then(handleDeleted);
     }).catch(function () { addBlock("alert", "Could not delete that chat."); });
   }
 
@@ -1735,22 +1761,37 @@ window.CRITIQUE_CODE_TOKEN = "__CRITIQUE_CODE_TOKEN__";
   }
 
   function resetUsage() {
-    tokensIn = 0; tokensOut = 0; tokensReason = 0; contextUsed = 0;
+    tokensIn = 0; tokensOut = 0; tokensReason = 0; tokensCache = 0; lastCache = 0; snapshotCache = 0; contextUsed = 0;
     lastInput = 0; lastOutput = 0; lastReason = 0; costUsd = 0; usageHistory = [];
     renderUsagePanel(studioCosts);
+  }
+
+  function cacheReadFrom(ev) {
+    var row = ev && ev.usage && typeof ev.usage === "object" ? ev.usage : ev;
+    if (!row) return 0;
+    return Number(row.cache_read_tokens || row.cachedInputTokens || row.cached_input_tokens || row.cacheReadInputTokens || row.cacheRead || row.cache_read_input_tokens || 0) || 0;
+  }
+
+  function cacheHitLabelText(inputTokens, cacheReadTokens, ratio) {
+    var cache = Math.max(0, Number(cacheReadTokens || 0));
+    if (!(cache > 0)) return "";
+    var value = Number(ratio || 0) > 0 ? Math.min(1, Number(ratio)) : cache / (Math.max(0, Number(inputTokens || 0)) + cache);
+    if (!(value > 0)) return "";
+    return Math.round(value * 100) + "% cached";
   }
 
   function addUsage(ev) {
     lastInput = Number(ev.input_tokens || 0);
     lastOutput = Number(ev.output_tokens || 0);
     lastReason = Number(ev.reasoning_tokens || 0);
-    tokensIn += lastInput; tokensOut += lastOutput; tokensReason += lastReason;
+    lastCache = cacheReadFrom(ev);
+    tokensIn += lastInput; tokensOut += lastOutput; tokensReason += lastReason; tokensCache += lastCache;
     var eventCost = Number(ev.cost_usd || 0);
     if (!eventCost) eventCost = estimateUsageCostUsd(lastInput, lastOutput, lastReason);
     costUsd += eventCost;
     contextUsed = lastInput + lastOutput + lastReason;
     usageHistory.push({
-      input: lastInput, output: lastOutput, reasoning: lastReason,
+      input: lastInput, output: lastOutput, reasoning: lastReason, cache: lastCache,
       cost: Number(ev.cost_usd || 0), model: ev.model || "", phase: ev.source || ev.phase || "author", at: Date.now()
     });
     if (usageHistory.length > 80) usageHistory = usageHistory.slice(-80);
@@ -1786,6 +1827,15 @@ window.CRITIQUE_CODE_TOKEN = "__CRITIQUE_CODE_TOKEN__";
     var totalInput = costs && Number(costs.total_input || 0) || tokensIn;
     var totalOutput = costs && Number(costs.total_output || 0) || tokensOut;
     var ui = document.getElementById("usage-input"); if (ui) ui.textContent = fmtNum(totalInput);
+    var cacheRead = Math.max(tokensCache, snapshotCache);
+    if (costs) {
+      var costCache = Number(costs.cache_read_tokens || costs.total_cache_read_tokens || costs.cached_input_tokens || costs.cachedInputTokens || costs.cacheReadTokens || costs.cache_read_input_tokens || 0) || 0;
+      if (costCache > 0) cacheRead = costCache;
+    }
+    var cacheRatio = costs ? Number(costs.cache_hit_ratio || costs.cached_ratio || 0) || 0 : 0;
+    var cacheLabel = cacheHitLabelText(totalInput, cacheRead, cacheRatio);
+    var ucache = document.getElementById("usage-cache");
+    if (ucache) ucache.textContent = cacheLabel ? "· " + cacheLabel : "";
     var uo = document.getElementById("usage-output"); if (uo) uo.textContent = fmtNum(totalOutput);
     var ur = document.getElementById("usage-reason"); if (ur) ur.textContent = fmtNum(tokensReason);
     var reported = costUsd || (costs && Number(costs.total_cost_usd || 0)) || 0;
@@ -2069,6 +2119,7 @@ window.CRITIQUE_CODE_TOKEN = "__CRITIQUE_CODE_TOKEN__";
       return;
     }
     pendingExecId = req.id;
+    pendingExecDigest = req.args_digest;
     if (purposeEl) purposeEl.textContent = req.purpose || "";
     if (previewEl) previewEl.textContent = req.preview || "";
     modalEl.className = "open";
@@ -2218,6 +2269,14 @@ window.CRITIQUE_CODE_TOKEN = "__CRITIQUE_CODE_TOKEN__";
     if (s.findings) { findings = s.findings; renderFindings(); }
     if (s.gate) renderGate({ text: JSON.stringify(s.gate) });
     if (s.event_id) lastEventId = s.event_id;
+    if (s.costs) studioCosts = s.costs;
+    var snapCache = Number(
+      s.cache_read_tokens || s.cachedInputTokens || s.cached_input_tokens
+      || (s.usage && (s.usage.cache_read_tokens || s.usage.cachedInputTokens || s.usage.cached_input_tokens))
+      || (s.costs && (s.costs.cache_read_tokens || s.costs.total_cache_read_tokens || s.costs.cachedInputTokens || s.costs.cached_input_tokens))
+      || 0
+    ) || 0;
+    if (snapCache > 0) snapshotCache = snapCache;
     updateContextRing();
   }
 
@@ -2511,13 +2570,13 @@ window.CRITIQUE_CODE_TOKEN = "__CRITIQUE_CODE_TOKEN__";
       enqueuePrompt(text, images);
       return;
     }
-    dispatchPrompt(text || "Look at the attached image.", images);
+    dispatchPrompt(text || "Look at the attached image.", images, !!steerNow && busy);
   }
 
   function decide(decision) {
     if (!pendingExecId) return;
     var id = pendingExecId;
-    api("POST", "/api/exec", { id: id, decision: decision }).then(function () {
+    api("POST", "/api/exec", { args_digest: pendingExecDigest, id: id, decision: decision }).then(function () {
       showExec(null);
     }).catch(function () {
       addBlock("alert", "Could not resolve the run.");
@@ -3133,9 +3192,15 @@ window.CRITIQUE_CODE_TOKEN = "__CRITIQUE_CODE_TOKEN__";
   });
   on("approve", "click", function () { decide("approve"); });
   on("always", "click", function () { decide("always"); });
+  on("always-prefix", "click", function () {
+    if (!pendingExecId) return;
+    api("POST", "/api/exec", { args_digest: pendingExecDigest, id: pendingExecId, decision: "always", scope: "session", allowPrefix: true }).then(function () {
+      showExec(null);
+    }).catch(function () {});
+  });
   on("always-session", "click", function () {
     if (!pendingExecId) return;
-    api("POST", "/api/exec", { id: pendingExecId, decision: "always", scope: "session" }).then(function () {
+    api("POST", "/api/exec", { args_digest: pendingExecDigest, id: pendingExecId, decision: "always", scope: "session" }).then(function () {
       showExec(null);
     }).catch(function () {});
   });

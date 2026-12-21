@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { openBrowser } from './platform-primitives.ts'
 
 import {
   inferenceBaseUrl,
@@ -34,11 +34,8 @@ function defaultSleep(ms: number) {
 }
 
 function defaultOpenUrl(url: string) {
-  try {
-    spawn('open', [url], { stdio: 'ignore', detached: true }).unref()
-  } catch {
-    // The user can paste the verification URL.
-  }
+  // Best effort on every platform; the user can paste the verification URL.
+  openBrowser(url)
 }
 
 export async function beginCritiqueInferenceLogin(input: {

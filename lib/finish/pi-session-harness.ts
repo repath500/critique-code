@@ -4,18 +4,28 @@ import { isAbsolute } from 'node:path'
 import type { CritiqueHandoff } from '@critique/protocol'
 import type { AgentConversation, SessionProvider } from './runtime-providers.ts'
 import type { PiProjectedTool, PiKernelRole, PiReviewRole } from './pi-check-tool.ts'
+import { CODEMODE_AUTHOR_HINT } from './pi-codemode-policy.ts'
+
+export type PiCostStatus = 'billed' | 'estimated' | 'free' | 'subscription' | 'unknown'
 
 export type PiKernelUsage = {
   input_tokens: number
   output_tokens: number
   reasoning_tokens: number
+  cache_read_tokens?: number
+  cache_write_tokens?: number
   cost_usd?: number
+  cost_status?: PiCostStatus
 }
 
 export type PiProviderGeneration = {
   call_id: `picall_${string}`
   session_id: string
+  parent_session_id?: string
+  role?: string
   phase: PiKernelRole | string
+  logical_operation?: string
+  retry_of_call_id?: `picall_${string}`
   provider: string
   model: string
   provider_generation_id?: string
@@ -27,13 +37,16 @@ export type PiProviderGeneration = {
 }
 
 export type PiKernelEvent = {
-  type: 'session_started' | 'text_delta' | 'reasoning_delta' | 'tool_started' | 'tool_completed' | 'usage' | 'session_completed' | 'session_failed'
+  type: 'session_started' | 'text_delta' | 'reasoning_delta' | 'tool_started' | 'tool_completed' | 'usage' | 'turn_end' | 'session_completed' | 'session_failed'
+  /** Set on `turn_end`: zero-based model turn index inside one prompt() loop. */
+  turn_index?: number
   at: string
   text?: string
   tool_name?: string
   tool_call_id?: string
   tool_action?: string
   detail?: string
+  duration_ms?: number
   usage?: PiKernelUsage
   generation?: PiProviderGeneration
   generation_id?: string
@@ -48,12 +61,18 @@ export type PiKernelResourcePolicy = {
   project_context_files: false
   project_commands: false
   project_themes: false
-  compaction: false
+  compaction: boolean
 }
 
 export type { PiKernelRole, PiReviewRole } from './pi-check-tool.ts'
 
 export type PiThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
+
+export type PiSessionPersistenceOptions = {
+  store_root: string
+  thread_id: string
+  resume?: boolean
+}
 
 export type PiKernelSessionRequest = {
   session_id: string
@@ -67,7 +86,18 @@ export type PiKernelSessionRequest = {
   resources: PiKernelResourcePolicy
   tools: PiProjectedTool[]
   thinking_level?: PiThinkingLevel
+  persistence?: PiSessionPersistenceOptions
+  /**
+   * Pi 1.10 active-tool narrowing. Every tool in `tools` is registered; only
+   * these names are declared to the model until `setActiveTools` changes them.
+   */
+  initial_active_tools?: string[]
+  /** Pi 1.10 `tool_call` gate. `block` refuses the call with `reason`; `terminate` also ends the loop. */
+  before_tool_call?: PiBeforeToolCall
 }
+
+export type PiBeforeToolCallDecision = { block?: boolean; reason?: string; terminate?: boolean } | void
+export type PiBeforeToolCall = (input: { tool_name: string; tool_call_id?: string; args: unknown }) => Promise<PiBeforeToolCallDecision> | PiBeforeToolCallDecision
 
 export type PiKernelTurnResult = {
   output: unknown
@@ -83,12 +113,36 @@ export interface PiKernelSession {
   subscribe(listener: (event: PiKernelEvent) => void | Promise<void>): () => void
   abort(): Promise<void>
   close(): Promise<void>
+  steer?(prompt: string): Promise<boolean>
+  followUp?(prompt: string): Promise<boolean>
+  setThinkingLevel?(level: PiThinkingLevel): Promise<boolean> | boolean
+  setModel?(model: string): Promise<boolean>
+  compact?(instructions?: string): Promise<{ compacted: boolean; summary?: string }>
+  /** Pi 1.10 setActiveToolsByName: re-declares the model-visible tool set for the next turn. */
+  setActiveTools?(toolNames: string[]): boolean
 }
 
 /** Pi SDK details vary here; harness policy does not. */
 export interface PiKernelDriver {
   createSession(request: PiKernelSessionRequest): Promise<PiKernelSession>
   health(): Promise<{ ok: boolean; detail: string }>
+}
+
+export type PiAgenticControl = {
+  /** Injects a message into the running Pi loop (Pi 1.10 steer). False when unsupported. */
+  steer(text: string): Promise<boolean>
+  /** Stops the running loop; the turn resolves with stop_reason `controller_abort`. */
+  abort(): Promise<void>
+  /** Re-declares the model-visible tools for the next turn. False when the driver cannot. */
+  setActiveTools(toolNames: string[]): boolean
+}
+
+export type PiAgenticTurn = {
+  conversation: AgentConversation
+  output: string
+  usage: PiKernelUsage
+  stop_reason: PiKernelTurnResult['stop_reason'] | 'timeout' | 'controller_abort'
+  generations: PiProviderGeneration[]
 }
 
 export interface StructuredOutputParser<T> {
@@ -127,7 +181,7 @@ const fixedResourcePolicy: PiKernelResourcePolicy = {
 }
 
 const reviewRoles = new Set<PiReviewRole>(['critic', 'specialist', 'adjudicator', 'repairer', 'verifier'])
-const forbiddenToolNames = /^(?:bash|shell|terminal|exec|command)$/i
+const forbiddenToolNames = /^(?:bash|shell|terminal|exec|command|powershell)$/i
 
 function roleDirective(role: PiReviewRole): string {
   if (role === 'adjudicator') {
@@ -166,6 +220,7 @@ export function buildPiAuthorSystemPrompt(instruction?: string, skillCatalog?: s
     'Implement observable behavior in code. Do not treat an app settings map, env key, or feature-flag table as the task unless the user named that change.',
     'Write repository files through the CAS file tool. Create parent directories only through that tool. Prefer named checks and critique_workspace (glob, grep, parse, memory, identifier rename). Use critique_run only when a user-approved process is required. critique_workspace fetch may load one public http(s) page; other network stays on critique_run.',
     'Use critique_task for independent search or isolated implementation slices. Prefer agent explore for read-only research. Use general or implement for a bounded write slice. You may start several workers in one turn. Native evidence is /review and /ship, not a worker. When the user asks for the Critique CLI sidecar, call critique_cli. That JSON is not Evidence. Do not spawn critique through critique_run. Never call critique_cli when CRITIQUE_CHILD_RUN or CRITIQUE_DISABLE_REENTRY is set.',
+    CODEMODE_AUTHOR_HINT,
     'Built-in skills include code-review, critique-review, critique-cli, requesting-code-review, tdd, workspace-intel, web-context, youtube-transcript, docker-sandbox, and scheduled-task. Load a skill when its description matches the task.',
     ...(skillCatalog?.trim()
       ? [skillCatalog.trim().slice(0, 12_000)]
@@ -251,8 +306,23 @@ function parseStructuredOutput(raw: unknown, maxBytes: number): unknown {
   try {
     return JSON.parse(serialized)
   } catch {
+    // A response that is exactly one fenced JSON block carries the same value;
+    // unwrapping it is lossless and saves a paid format-retry conversation.
+    // Anything else (prose around JSON, several blocks) stays a failure.
+    const fenced = loneJsonFence(serialized)
+    if (fenced !== undefined) {
+      try { return JSON.parse(fenced) } catch { /* fall through to the format retry */ }
+    }
     throw new Error('Pi structured output must be one exact JSON value without markdown fences.')
   }
+}
+
+const loneFencePattern = /^\s*```(?:json|JSON|jsonc)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```\s*$/
+
+function loneJsonFence(text: string): string | undefined {
+  const match = loneFencePattern.exec(text)
+  if (!match || match[1]!.includes('```')) return undefined
+  return match[1]
 }
 
 export type PiReviewSessionProviderOptions = {
@@ -290,6 +360,9 @@ export class PiReviewSessionProvider implements SessionProvider {
     prompt_cache: AgentConversation['prompt_cache']
     workspace_id?: string
     handoff?: CritiqueHandoff
+    /** Pi 1.10 active-tool narrowing (CRAH phase gating). Names must be in the projected tool set. */
+    initial_active_tools?: string[]
+    before_tool_call?: PiBeforeToolCall
   }): Promise<AgentConversation> {
     if (!reviewRoles.has(input.role as PiReviewRole)) throw new Error(`Pi review harness does not support role ${input.role}.`)
     if (!input.fresh) throw new Error('CritiqueCode Pi review sessions must be fresh.')
@@ -318,6 +391,10 @@ export class PiReviewSessionProvider implements SessionProvider {
       prompt_cache: 'disabled',
       resources: structuredClone(fixedResourcePolicy),
       tools,
+      ...(input.initial_active_tools
+        ? { initial_active_tools: input.initial_active_tools.filter((name) => tools.some((tool) => tool.name === name)) }
+        : {}),
+      ...(input.before_tool_call ? { before_tool_call: input.before_tool_call } : {}),
     })
     const id = conversationId(input.session_id, kernel.id)
     const conversation: AgentConversation = {
@@ -339,7 +416,9 @@ export class PiReviewSessionProvider implements SessionProvider {
     }
     active.unsubscribe = kernel.subscribe(async (event) => {
       if (active.closed) return
-      const captured = structuredClone(event)
+      const captured = (event.type === 'text_delta' || event.type === 'reasoning_delta')
+        ? { ...event }
+        : structuredClone(event)
       active.events.push(captured)
       await this.#options.on_event?.({ conversation_id: id, event: captured })
     })
@@ -436,11 +515,98 @@ export class PiReviewSessionProvider implements SessionProvider {
     }
   }
 
+  /**
+   * One-shot agentic turn whose result is NOT model-authored JSON. Used by the
+   * CRAH review loop, where the report is compiled from controller-owned
+   * review state and the evidence ledger, so the final assistant text is
+   * informational only. `on_event` receives live controls so a controller
+   * (the review governor) can steer or abort the running Pi loop between
+   * model turns. Never throws on a timeout or controller stop: the caller
+   * compiles a partial report and discloses the termination.
+   */
+  async runAgentic(input: {
+    signal?: AbortSignal
+    conversation_id: string
+    prompt: string
+    timeout_ms: number
+    on_event?: (event: PiKernelEvent, control: PiAgenticControl) => void | Promise<void>
+  }): Promise<PiAgenticTurn> {
+    const active = this.#sessions.get(input.conversation_id)
+    if (!active || active.closed) throw new Error(`Pi conversation ${input.conversation_id} is not active.`)
+    if (active.used) throw new Error('CritiqueCode Pi role conversations are one-shot and cannot be resumed.')
+    if (!input.prompt.trim()) throw new Error('Pi stage prompt cannot be empty.')
+    active.used = true
+    active.prompt_count += 1
+    const timeoutMs = Math.max(1, Math.min(input.timeout_ms, 30 * 60_000))
+    const controller = new AbortController()
+    let timedOut = false
+    let stoppedByController = false
+    const kernel = active.kernel
+    const control: PiAgenticControl = {
+      steer: async (text) => {
+        if (active.closed || !text.trim() || !kernel.steer) return false
+        try { return await kernel.steer(text) } catch { return false }
+      },
+      setActiveTools: (toolNames) => {
+        if (active.closed || !kernel.setActiveTools) return false
+        try { return kernel.setActiveTools(toolNames) } catch { return false }
+      },
+      abort: async () => {
+        if (active.closed || controller.signal.aborted) return
+        stoppedByController = true
+        controller.abort(new Error('Review controller stopped the session.'))
+        await kernel.abort().catch(() => undefined)
+      },
+    }
+    const onAbort = () => { void control.abort() }
+    input.signal?.addEventListener('abort', onAbort, { once: true })
+    if (input.signal?.aborted) onAbort()
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort(new Error(`Pi session exceeded ${timeoutMs}ms.`))
+      void kernel.abort()
+    }, timeoutMs)
+    const unsubscribe = input.on_event
+      ? kernel.subscribe(async (event) => {
+        if (active.closed) return
+        try { await input.on_event!(event, control) } catch { /* controller hooks never break a turn */ }
+      })
+      : () => undefined
+    const generations: PiProviderGeneration[] = []
+    try {
+      let turn: PiKernelTurnResult
+      try {
+        turn = await kernel.prompt({ prompt: input.prompt, signal: controller.signal })
+      } catch (error) {
+        if (!timedOut && !stoppedByController) throw error
+        turn = { output: '', usage: { input_tokens: 0, output_tokens: 0, reasoning_tokens: 0 }, stop_reason: 'aborted' }
+      }
+      for (const generation of turn.generations?.length ? turn.generations : turn.generation ? [turn.generation] : []) {
+        generations.push(structuredClone(generation))
+        await this.#options.on_generation?.(structuredClone(generation))
+      }
+      return {
+        conversation: structuredClone(active.conversation),
+        output: typeof turn.output === 'string' ? turn.output : JSON.stringify(turn.output ?? ''),
+        usage: structuredClone(turn.usage),
+        stop_reason: timedOut ? 'timeout' : stoppedByController ? 'controller_abort' : turn.stop_reason,
+        generations,
+      }
+    } finally {
+      input.signal?.removeEventListener('abort', onAbort)
+      clearTimeout(timer)
+      unsubscribe()
+      await this.close(input.conversation_id)
+    }
+  }
+
   async close(conversationId: string): Promise<void> {
     const active = this.#sessions.get(conversationId)
     if (!active || active.closed) return
     active.closed = true
     active.unsubscribe()
+    // Session ids stay reserved in #sessionIds; the event history does not.
+    this.#sessions.delete(conversationId)
     await active.kernel.close()
   }
 
@@ -485,6 +651,7 @@ export class PiAuthorSessionProvider {
     require_write?: boolean
     system_prompt?: string
     thinking_level?: PiKernelSessionRequest['thinking_level']
+    persistence?: PiSessionPersistenceOptions
   }): Promise<AgentConversation> {
     if (this.#sessionIds.has(input.session_id)) throw new Error(`Pi session id ${input.session_id} has already been used.`)
     const workspace = await this.#options.resolve_workspace(input.workspace_id)
@@ -508,9 +675,14 @@ export class PiAuthorSessionProvider {
         ?? buildPiAuthorSystemPrompt(this.#options.instruction, this.#options.skill_catalog),
       fresh,
       prompt_cache: promptCache,
-      resources: { ...structuredClone(fixedResourcePolicy), project_skills: true },
+      resources: {
+        ...structuredClone(fixedResourcePolicy),
+        project_skills: true,
+        compaction: promptCache === 'enabled',
+      },
       tools,
       ...(input.thinking_level ? { thinking_level: input.thinking_level } : {}),
+      ...(input.persistence ? { persistence: input.persistence } : {}),
     })
     const id = conversationId(input.session_id, kernel.id)
     const conversation: AgentConversation = {
@@ -532,7 +704,9 @@ export class PiAuthorSessionProvider {
     }
     active.unsubscribe = kernel.subscribe(async (event) => {
       if (active.closed) return
-      const captured = structuredClone(event)
+      const captured = (event.type === 'text_delta' || event.type === 'reasoning_delta')
+        ? { ...event }
+        : structuredClone(event)
       active.events.push(captured)
       await this.#options.on_event?.({ conversation_id: id, event: captured })
     })
@@ -566,10 +740,51 @@ export class PiAuthorSessionProvider {
       if (Buffer.byteLength(serialized) > this.#maxOutputBytes) {
         throw new Error(`Pi author output exceeded ${this.#maxOutputBytes} bytes.`)
       }
-      return { ...turn, events: structuredClone(active.events) }
+      // Hand over this turn's events (plus any that arrived late after the
+      // previous turn) instead of cloning the whole session history each turn;
+      // events were cloned once on capture, and a long session stays O(turn).
+      const events = active.events
+      active.events = []
+      return { ...turn, events }
     } finally {
       clearTimeout(timer)
     }
+  }
+
+  async steer(conversationId: string, prompt: string): Promise<boolean> {
+    const active = this.#sessions.get(conversationId)
+    if (!active || active.closed || typeof active.kernel.steer !== 'function') return false
+    const trimmed = prompt.trim()
+    if (!trimmed) return false
+    return active.kernel.steer(trimmed)
+  }
+
+  async followUp(conversationId: string, prompt: string): Promise<boolean> {
+    const active = this.#sessions.get(conversationId)
+    if (!active || active.closed || typeof active.kernel.followUp !== 'function') return false
+    const trimmed = prompt.trim()
+    if (!trimmed) return false
+    return active.kernel.followUp(trimmed)
+  }
+
+  async setThinkingLevel(conversationId: string, level: PiThinkingLevel): Promise<boolean> {
+    const active = this.#sessions.get(conversationId)
+    if (!active || active.closed || typeof active.kernel.setThinkingLevel !== 'function') return false
+    return Boolean(await active.kernel.setThinkingLevel(level))
+  }
+
+  async setModel(conversationId: string, model: string): Promise<boolean> {
+    const active = this.#sessions.get(conversationId)
+    if (!active || active.closed || typeof active.kernel.setModel !== 'function') return false
+    const ok = await active.kernel.setModel(model)
+    if (ok) active.conversation.model = model
+    return ok
+  }
+
+  async compact(conversationId: string, instructions?: string): Promise<{ compacted: boolean; summary?: string }> {
+    const active = this.#sessions.get(conversationId)
+    if (!active || active.closed || typeof active.kernel.compact !== 'function') return { compacted: false }
+    return active.kernel.compact(instructions)
   }
 
   async abortAll(): Promise<void> {
@@ -583,6 +798,8 @@ export class PiAuthorSessionProvider {
     if (!active || active.closed) return
     active.closed = true
     active.unsubscribe()
+    // Session ids stay reserved in #sessionIds; the event history does not.
+    this.#sessions.delete(conversationId)
     await active.kernel.close()
   }
 

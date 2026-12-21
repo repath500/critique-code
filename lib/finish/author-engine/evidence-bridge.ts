@@ -116,6 +116,7 @@ export function recordAuthorRequirementEvidence(input: RecordAuthorRequirementEv
     task_id: input.task.task_id,
     task_revision: input.task.revision,
     requirement_id: input.requirement.id,
+    workspace_digest: input.result.state.tree_digest,
   }) as `cl_${string}`
   const implementationPaths = unique(input.implementation?.paths ?? [])
   const relevantPaths = unique([

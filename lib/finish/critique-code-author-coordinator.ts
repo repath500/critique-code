@@ -761,6 +761,13 @@ export class CritiqueCodeAuthorCoordinator {
     return this.session().requirements
   }
 
+  invariants(): string[] {
+    return [...new Set([
+      ...(this.#compiledTask?.invariants ?? []),
+      ...this.session().task.constraints,
+    ])]
+  }
+
   requirementPrompt(): string {
     const requirements = this.requirements()
     if (requirements.length === 0) return ''
@@ -817,19 +824,10 @@ export class CritiqueCodeAuthorCoordinator {
           validation_id: assessment.validation_id ?? `reqval_${createHash('sha256').update(canonicalCritiqueJson({ requirement: requirement.id, request: assessment.request_id, check: assessment.check_id, digest: assessment.workspace_digest })).digest('hex').slice(0, 24)}`,
           requirement_id: requirement.id,
         }
-        const sufficient = proof.result === 'passed'
-          && proof.qualification === 'qualifying'
-          && proof.binding === 'valid'
-          && proof.evidence_eligible
-          && evidenceStrengthAtLeast(proof.maximum_strength, requirement.proof_policy.minimum_strength)
-          && (requirement.proof_policy.accepted_capabilities.length === 0
-            || requirement.proof_policy.accepted_capabilities.includes(proof.capability))
-          && !(requirement.kind !== 'compatibility'
-            && requirement.proof_policy.regression_only_capabilities.includes(proof.capability))
-          && (requirement.proof_policy.accepted_semantics.length === 0
-            ? requirement.accepted_proof_semantics.includes(proof.proof_semantics)
-            : requirement.proof_policy.accepted_semantics.includes(proof.proof_semantics))
-          && (proof.targeted_paths.length > 0 || proof.targeted_symbols.length > 0 || proof.targeted_tests.length > 0 || proof.targeted_regions.length > 0 || Boolean(proof.targeted_query))
+        // One predicate decides "verified" everywhere (see
+        // qualifyingRequirementValidation); a private copy here had drifted to
+        // demand a target even when the proof policy does not require one.
+        const sufficient = qualifyingRequirementValidation(requirement, proof)
           && proof.workspace_digest === current.current_workspace_digest
         if (!sufficient) {
           return {

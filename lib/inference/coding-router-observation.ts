@@ -12,7 +12,9 @@ export type CodingRouterObservation = {
   codeSurface: number
   transcript: string
   lastUserText: string
+  firstUserText: string
   struggling: boolean
+  looksLikeFim: boolean
 }
 
 const ERROR_SIGNAL =
@@ -67,14 +69,21 @@ export function observeCodingRouterRequest(body: Record<string, unknown>): Codin
   let hasVideo = false
   let toolLoopInFlight = false
   let toolErrorCount = 0
+  let firstUserText = ''
   let lastUserText = ''
 
   for (const raw of messages) {
     const message = asRecord(raw)
     if (!message) continue
     const role = message.role
-    collectText(message.content, texts)
-    if (role === 'user' && texts.length > 0) lastUserText = texts[texts.length - 1] ?? lastUserText
+    const chunk: string[] = []
+    collectText(message.content, chunk)
+    texts.push(...chunk)
+    if (role === 'user' && chunk.length > 0) {
+      const piece = chunk.join('\n')
+      if (!firstUserText) firstUserText = piece
+      lastUserText = piece
+    }
     if (contentHasType(message.content, new Set(['image_url', 'image', 'input_image']))) hasVision = true
     if (contentHasType(message.content, new Set(['video_url', 'input_video']))) hasVideo = true
     if (role === 'tool' || (Array.isArray(message.tool_calls) && message.tool_calls.length > 0)) {
@@ -94,6 +103,16 @@ export function observeCodingRouterRequest(body: Record<string, unknown>): Codin
     toolErrorCount >= 2 ||
     (toolErrorCount >= 1 && messages.length >= 8) ||
     /\b(keep failing|i am stuck|going in circles|same error again)\b/i.test(lastUserText)
+  const hasPrefixSuffix = typeof body.prefix === 'string' || typeof body.suffix === 'string'
+  const looksLikeFim =
+    hasPrefixSuffix ||
+    (!hasDeclaredTools &&
+      !toolLoopInFlight &&
+      lastUserText.length > 0 &&
+      lastUserText.length < 1_200 &&
+      /\b(?:complete (?:this|the)|fill[- ]in[- ]the[- ]middle|autocomplete|ghost text|unfinished (?:function|snippet))\b/i.test(
+        lastUserText,
+      ))
 
   return {
     hasTools: hasDeclaredTools || toolLoopInFlight,
@@ -107,7 +126,9 @@ export function observeCodingRouterRequest(body: Record<string, unknown>): Codin
     codeSurface,
     transcript: transcript.slice(-12_000),
     lastUserText: lastUserText.slice(-4_000),
+    firstUserText: firstUserText.slice(0, 1_600),
     struggling,
+    looksLikeFim,
   }
 }
 
@@ -132,7 +153,12 @@ export function observationNeeds(observation: CodingRouterObservation): CodingNe
     needs.speed = 0.2
   }
   needs.codeEdit = Math.max(needs.codeEdit, observation.codeSurface)
-  if (!observation.hasTools && observation.codeSurface < 0.15 && observation.approxPromptTokens < 1_200) {
+  if (observation.looksLikeFim && !observation.hasTools) {
+    needs.fimComplete = Math.max(needs.fimComplete, 0.7)
+    needs.speed = Math.max(needs.speed, 0.55)
+    needs.economy = Math.max(needs.economy, 0.45)
+    needs.agentHorizon = Math.min(needs.agentHorizon, 0.25)
+  } else if (!observation.hasTools && observation.codeSurface < 0.15 && observation.approxPromptTokens < 1_200) {
     needs.fimComplete = 0.28
     needs.speed = 0.35
     needs.economy = 0.4

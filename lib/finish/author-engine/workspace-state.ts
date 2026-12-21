@@ -74,25 +74,31 @@ export function workspacePathDelta(before: AuthorWorkspaceState, after: AuthorWo
   }).sort()
 }
 
-export async function captureAuthorWorkspaceSnapshot(repositoryRoot: string, now = () => new Date()): Promise<{ state: AuthorWorkspaceState; capsule: ChangeCapsule }> {
-  const capsule = await buildWorkingTreeCapsule({ repositoryRoot })
+export async function captureAuthorWorkspaceSnapshot(
+  repositoryRoot: string,
+  now = () => new Date(),
+  existingCapsule?: ChangeCapsule,
+): Promise<{ state: AuthorWorkspaceState; capsule: ChangeCapsule }> {
+  const capsule = existingCapsule ?? await buildWorkingTreeCapsule({ repositoryRoot })
   const state = workspaceStateFromCapsule(capsule, now().toISOString())
   const pathDigests: Record<string, `sha256:${string}` | null> = { ...(state.path_digests ?? {}) }
-  for (const path of capsule.changed_paths) {
-    if (Object.prototype.hasOwnProperty.call(pathDigests, path)) continue
-    const target = resolve(repositoryRoot, path)
-    try {
-      const metadata = await lstat(target)
-      if (!metadata.isFile() || metadata.isSymbolicLink()) {
-        pathDigests[path] = null
-        continue
+  const missingPaths = capsule.changed_paths.filter((path) => !Object.prototype.hasOwnProperty.call(pathDigests, path))
+  const batchSize = 24
+  for (let i = 0; i < missingPaths.length; i += batchSize) {
+    const batch = missingPaths.slice(i, i + batchSize)
+    const entries = await Promise.all(batch.map(async (path): Promise<[string, `sha256:${string}` | null]> => {
+      const target = resolve(repositoryRoot, path)
+      try {
+        const metadata = await lstat(target)
+        if (!metadata.isFile() || metadata.isSymbolicLink()) return [path, null]
+        const content = await readFile(target)
+        return [path, `sha256:${createHash('sha256').update(content).digest('hex')}`]
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [path, null]
+        throw error
       }
-      const content = await readFile(target)
-      pathDigests[path] = `sha256:${createHash('sha256').update(content).digest('hex')}`
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') pathDigests[path] = null
-      else throw error
-    }
+    }))
+    for (const [path, digest] of entries) pathDigests[path] = digest
   }
   return { state: { ...state, path_digests: pathDigests }, capsule }
 }
@@ -105,6 +111,7 @@ export type AuthorWorkspaceBoundaryOptions = {
   repository_root: string
   now?: () => Date
   on_observation?: (observation: AuthorWorkspaceObservation) => void | Promise<void>
+  on_digest_rebased?: (observation: AuthorWorkspaceObservation) => void | Promise<void>
 }
 
 /** Single live workspace/mutation boundary used by the author controller. */
@@ -112,9 +119,11 @@ export class AuthorWorkspaceBoundary {
   readonly #repositoryRoot: string
   readonly #now: () => Date
   readonly #onObservation?: AuthorWorkspaceBoundaryOptions['on_observation']
+  readonly #onDigestRebased?: AuthorWorkspaceBoundaryOptions['on_digest_rebased']
   #state: AuthorWorkspaceState | undefined
   #initial: AuthorWorkspaceState | undefined
   #capsule: ChangeCapsule | undefined
+  #capsuleStale = false
   #initialCapsule: ChangeCapsule | undefined
   #sequence = 0
   #tail: Promise<void> = Promise.resolve()
@@ -125,6 +134,7 @@ export class AuthorWorkspaceBoundary {
     this.#repositoryRoot = options.repository_root
     this.#now = options.now ?? (() => new Date())
     this.#onObservation = options.on_observation
+    this.#onDigestRebased = options.on_digest_rebased
   }
 
   state(): AuthorWorkspaceState | undefined {
@@ -143,6 +153,7 @@ export class AuthorWorkspaceBoundary {
   }
 
   capsule(): ChangeCapsule | undefined {
+    if (this.#capsuleStale) return undefined
     return this.#capsule ? structuredClone(this.#capsule) : undefined
   }
 
@@ -185,37 +196,114 @@ export class AuthorWorkspaceBoundary {
     }
   }
 
-  async initialize(): Promise<AuthorWorkspaceState> {
+  async initialize(existingCapsule?: ChangeCapsule): Promise<AuthorWorkspaceState> {
     return this.exclusive(async () => {
       if (this.#state) return structuredClone(this.#state)
-      const captured = await captureAuthorWorkspaceSnapshot(this.#repositoryRoot, this.#now)
+      const captured = await captureAuthorWorkspaceSnapshot(this.#repositoryRoot, this.#now, existingCapsule)
       this.#state = captured.state
       this.#capsule = captured.capsule
+      this.#capsuleStale = false
       this.#initial = structuredClone(this.#state)
       this.#initialCapsule = structuredClone(captured.capsule)
       return structuredClone(this.#state)
     })
   }
 
+  /**
+   * Fast-path boundary update for controller-owned CAS writes where the exact
+   * mutated path and content digest are already known. Avoids spawning 8 git
+   * subprocesses per single file edit; marks the Change Capsule stale so the
+   * next `reconcile()` (at check/review/turn boundaries) rebuilds it once.
+   */
+  async recordKnownWrite(input: {
+    source: AuthorMutationSource
+    path: string
+    previous_digest: `sha256:${string}` | null
+    resulting_digest: `sha256:${string}` | null
+  }): Promise<AuthorWorkspaceObservation> {
+    return this.exclusive(async () => {
+      await this.flushPending()
+      if (!this.#state) {
+        const captured = await captureAuthorWorkspaceSnapshot(this.#repositoryRoot, this.#now)
+        this.#state = captured.state
+        this.#capsule = captured.capsule
+        this.#capsuleStale = false
+        this.#initial = structuredClone(this.#state)
+        this.#initialCapsule = structuredClone(captured.capsule)
+      }
+      const before = this.#state!
+      const changed = input.previous_digest !== input.resulting_digest
+      if (!changed) {
+        return {
+          source: input.source,
+          before: structuredClone(before),
+          after: structuredClone(before),
+          changed: false,
+          changed_paths: [],
+        }
+      }
+      const nextDigests: Record<string, `sha256:${string}` | null> = { ...(before.path_digests ?? {}) }
+      nextDigests[input.path] = input.resulting_digest
+      const nextChangedPaths = [...new Set([...before.changed_paths, input.path])].sort()
+      const digestHash = createHash('sha256')
+      digestHash.update(before.candidate_sha)
+      digestHash.update('\0')
+      for (const path of Object.keys(nextDigests).sort()) {
+        digestHash.update(`${path}:${nextDigests[path] ?? 'null'}\n`)
+      }
+      const after: AuthorWorkspaceState = {
+        digest: `sha256:${digestHash.digest('hex')}`,
+        changed_paths: nextChangedPaths,
+        candidate_sha: before.candidate_sha,
+        captured_at: this.#now().toISOString(),
+        path_digests: nextDigests,
+      }
+      this.#capsuleStale = true
+      const observation: AuthorWorkspaceObservation = {
+        source: input.source,
+        before: structuredClone(before),
+        after: structuredClone(after),
+        changed: true,
+        changed_paths: [input.path],
+      }
+      this.#state = after
+      this.#sequence += 1
+      if (input.source !== 'external') this.#mutationPaths.add(input.path)
+      await this.acknowledge(observation)
+      return observation
+    })
+  }
+
   async reconcile(source: AuthorMutationSource = 'external'): Promise<AuthorWorkspaceObservation | undefined> {
     return this.exclusive(async () => {
       await this.flushPending()
+      const wasStale = this.#capsuleStale
       const captured = await captureAuthorWorkspaceSnapshot(this.#repositoryRoot, this.#now)
       const after = captured.state
       this.#capsule = captured.capsule
+      this.#capsuleStale = false
       const before = this.#state ?? after
+      const changedPaths = workspacePathDelta(before, after)
+      // When the boundary only holds an incremental digest from `recordKnownWrite`,
+      // upgrading to the canonical git capsule digest is not an external mutation
+      // unless at least one path digest actually differs.
+      const changed = wasStale
+        ? changedPaths.length > 0
+        : workspaceStateChanged(before, after)
       const observation: AuthorWorkspaceObservation = {
         source,
         before: structuredClone(before),
         after: structuredClone(after),
-        changed: workspaceStateChanged(before, after),
-        changed_paths: workspacePathDelta(before, after),
+        changed,
+        changed_paths: changedPaths,
       }
       this.#state = after
       if (observation.changed) {
         this.#sequence += 1
         if (source !== 'external') for (const path of observation.changed_paths) this.#mutationPaths.add(path)
         await this.acknowledge(observation)
+      } else if (wasStale && before.digest !== after.digest) {
+        await this.#onDigestRebased?.(structuredClone(observation))
       }
       return observation
     })
@@ -247,6 +335,7 @@ export class AuthorWorkspaceBoundary {
       const captured = await captureAuthorWorkspaceSnapshot(this.#repositoryRoot, this.#now)
       const after = captured.state
       this.#capsule = captured.capsule
+      this.#capsuleStale = false
       const observation: AuthorWorkspaceObservation = {
         source,
         before: structuredClone(before),

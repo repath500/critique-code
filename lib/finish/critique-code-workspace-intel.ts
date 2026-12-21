@@ -1,10 +1,14 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { readFile, readdir, stat } from 'node:fs/promises'
+import { lstat, readFile, readdir, stat } from 'node:fs/promises'
 import { createServer } from 'node:net'
-import { join } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 
-const SKIP_DIR_NAMES = new Set(['.git', 'node_modules', '.critique', 'dist'])
+const SKIP_DIR_NAMES = new Set([
+  '.git', 'node_modules', '.critique', 'dist', '.next', 'build', 'coverage',
+  'target', '.turbo', '.venv', 'vendor', '.cache', 'out', '.nuxt',
+])
+const WALK_CONCURRENCY = 8
 const SUBPROCESS_TIMEOUT_MS = 4_000
 const FETCH_TIMEOUT_MS = 8_000
 const FETCH_MAX_BYTES = 200_000
@@ -81,55 +85,105 @@ async function runCaptured(bin: string, args: string[], cwd: string): Promise<{ 
   }
 }
 
-async function walkWorkspaceFiles(root: string, pattern: string, maxHits: number): Promise<string[]> {
-  const hits: string[] = []
+function safeSubpath(root: string, path: string | undefined): string {
+  if (!path) return ''
+  const normalized = posixRel(path.trim())
+  if (!normalized || normalized === '.') return ''
+  if (normalized.startsWith('/') || /^[A-Za-z]:\//.test(normalized) || normalized.split('/').includes('..')) {
+    throw new Error(`Unsafe workspace path: ${path}`)
+  }
+  const target = resolve(root, normalized)
+  const rel = relative(root, target)
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`Unsafe workspace path: ${path}`)
+  }
+  return posixRel(rel)
+}
 
-  const visit = async (absDir: string, relDir: string) => {
-    if (hits.length >= maxHits) return
-    let entries
-    try {
-      entries = await readdir(absDir, { withFileTypes: true })
-    } catch {
-      return
-    }
-    for (const entry of entries) {
-      if (hits.length >= maxHits) return
-      if (SKIP_DIR_NAMES.has(entry.name)) continue
-      const rel = relDir ? `${relDir}/${entry.name}` : entry.name
-      const abs = join(absDir, entry.name)
-      if (entry.isDirectory()) {
-        await visit(abs, rel)
-        continue
-      }
-      if (entry.isFile() && matchGlob(rel, pattern)) hits.push(rel)
+async function checkedSearchBase(root: string, path: string | undefined) {
+  const base = safeSubpath(root, path)
+  let current = root
+  for (const part of base.split('/').filter(Boolean)) {
+    current = join(current, part)
+    if ((await lstat(current).catch(() => undefined))?.isSymbolicLink()) {
+      throw new Error(`Unsafe workspace path: ${path}`)
     }
   }
+  return base
+}
 
-  await visit(root, '')
-  return hits
+async function walkWorkspaceFiles(root: string, pattern: string, maxHits: number, relBase = ''): Promise<string[]> {
+  const hits: string[] = []
+  const startAbs = relBase ? join(root, relBase) : root
+  const queue: Array<{ abs: string; rel: string }> = [{ abs: startAbs, rel: '' }]
+  let active = 0
+  await new Promise<void>((resolveWalk) => {
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      resolveWalk()
+    }
+    const pump = () => {
+      if (hits.length >= maxHits || (queue.length === 0 && active === 0)) {
+        finish()
+        return
+      }
+      while (active < WALK_CONCURRENCY && queue.length > 0 && hits.length < maxHits) {
+        const job = queue.shift()!
+        active += 1
+        readdir(job.abs, { withFileTypes: true }).then((entries) => {
+          for (const entry of entries) {
+            if (hits.length >= maxHits) break
+            if (SKIP_DIR_NAMES.has(entry.name)) continue
+            const rel = job.rel ? `${job.rel}/${entry.name}` : entry.name
+            const abs = join(job.abs, entry.name)
+            if (entry.isDirectory()) queue.push({ abs, rel })
+            else if (entry.isFile() && matchGlob(rel, pattern)) hits.push(rel)
+          }
+        }).catch(() => undefined).finally(() => {
+          active -= 1
+          pump()
+        })
+      }
+    }
+    pump()
+  })
+  return relBase ? hits.map((rel) => `${relBase}/${rel}`) : hits
 }
 
 function shouldKeepHit(rel: string): boolean {
   return !posixRel(rel).split('/').some((segment) => SKIP_DIR_NAMES.has(segment))
 }
 
-export async function globWorkspace(root: string, pattern: string, maxHits = 200): Promise<string[]> {
+export async function globWorkspace(root: string, pattern: string, maxHits = 200, relBase = ''): Promise<string[]> {
+  relBase = await checkedSearchBase(root, relBase)
   if (await commandExists('fd')) {
-    const ran = await runCaptured('fd', ['--glob', pattern, '--max-results', String(maxHits), '.'], root)
+    const ran = await runCaptured(
+      'fd',
+      ['--type', 'f', '--glob', '--max-results', String(maxHits), '--', pattern, '.'],
+      relBase ? join(root, relBase) : root,
+    )
     if (ran.ok) {
       return ran.stdout
         .split('\n')
         .map((line) => posixRel(line.trim()))
-        .filter((line) => line && shouldKeepHit(line) && matchGlob(line, pattern))
+        .filter((line) => line && line !== '.' && matchGlob(line, pattern)
+          && shouldKeepHit(relBase ? `${relBase}/${line}` : line))
         .slice(0, maxHits)
+        .map((line) => (relBase ? `${relBase}/${line}` : line))
     }
   }
-  return walkWorkspaceFiles(root, pattern, maxHits)
+  return walkWorkspaceFiles(root, pattern, maxHits, relBase)
 }
 
 export type WorkspaceGrepHit = { path: string; line: number; text: string }
 
-function parseGrepLines(stdout: string, maxHits: number): WorkspaceGrepHit[] {
+function parseGrepLines(
+  stdout: string,
+  maxHits: number,
+  filter?: { glob: string; base: string },
+): WorkspaceGrepHit[] {
   const hits: WorkspaceGrepHit[] = []
   for (const raw of stdout.split('\n')) {
     if (hits.length >= maxHits) break
@@ -139,6 +193,12 @@ function parseGrepLines(stdout: string, maxHits: number): WorkspaceGrepHit[] {
     if (!match) continue
     const path = posixRel(match[1] ?? '')
     if (!path || !shouldKeepHit(path)) continue
+    if (filter?.glob) {
+      const scoped = filter.base && path.startsWith(`${filter.base}/`)
+        ? path.slice(filter.base.length + 1)
+        : path
+      if (!matchGlob(scoped, filter.glob)) continue
+    }
     hits.push({
       path,
       line: Number(match[2]),
@@ -152,9 +212,19 @@ function looksBinary(buffer: Buffer): boolean {
   return buffer.subarray(0, BINARY_PROBE_BYTES).includes(0)
 }
 
-async function grepWorkspaceJs(root: string, query: string, maxHits: number): Promise<WorkspaceGrepHit[]> {
+async function grepWorkspaceJs(
+  root: string,
+  query: string,
+  maxHits: number,
+  options: { path: string; glob?: string },
+): Promise<WorkspaceGrepHit[]> {
   const hits: WorkspaceGrepHit[] = []
-  const files = await globWorkspace(root, '**/*', Math.max(maxHits * 40, 800))
+  const files = await globWorkspace(
+    root,
+    options.glob ?? '**/*',
+    Math.max(maxHits * 40, 800),
+    options.path,
+  )
   for (const rel of files) {
     if (hits.length >= maxHits) break
     let bytes: Buffer
@@ -179,14 +249,35 @@ async function grepWorkspaceJs(root: string, query: string, maxHits: number): Pr
   return hits
 }
 
-export async function grepWorkspaceIntel(root: string, query: string, maxHits = 80): Promise<WorkspaceGrepHit[]> {
+export type GrepWorkspaceIntelOptions = { path?: string; glob?: string; literal?: boolean }
+
+export async function grepWorkspaceIntel(
+  root: string,
+  query: string,
+  maxHits = 80,
+  options?: GrepWorkspaceIntelOptions,
+): Promise<WorkspaceGrepHit[]> {
+  const base = await checkedSearchBase(root, options?.path)
+  const literal = options?.literal ? ['-F'] : []
+  const glob = options?.glob?.trim() || undefined
+  const target = base || '.'
+  const filter = glob ? { glob, base } : undefined
+
   if (await commandExists('rg')) {
-    const ran = await runCaptured('rg', ['-n', '--no-heading', '-I', '-H', '-e', query, '.'], root)
+    const ran = await runCaptured('rg', [
+      '-n', '--no-heading', '-I', '-H',
+      '--max-count', String(maxHits),
+      '--max-filesize', '2M',
+      ...(glob ? ['-g', glob] : []),
+      ...literal, '-e', query, '--', target,
+    ], root)
     if (ran.ok) return parseGrepLines(ran.stdout, maxHits)
   }
-  const git = await runCaptured('git', ['grep', '-n', '-I', '-e', query], root)
-  if (git.ok) return parseGrepLines(git.stdout, maxHits)
-  return grepWorkspaceJs(root, query, maxHits)
+  const gitArgs = ['grep', '-n', '-I', '--max-count', String(maxHits), ...literal, '-e', query]
+  if (base) gitArgs.push('--', base)
+  const git = await runCaptured('git', gitArgs, root)
+  if (git.ok) return parseGrepLines(git.stdout, maxHits, filter)
+  return grepWorkspaceJs(root, query, maxHits, { path: base, glob })
 }
 
 function splitLines(text: string): string[] {

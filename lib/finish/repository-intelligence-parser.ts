@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto'
-import ts from 'typescript'
+import type TS from 'typescript'
+
+import { loadTypeScript } from './lazy-typescript.ts'
 
 import {
   repositoryIntelligenceFileSchema,
@@ -8,6 +10,14 @@ import {
   type RepositoryIntelligenceFile,
   type RepositorySymbol,
 } from '@critique/protocol'
+
+// Bound by TypeScriptRepositoryParser on first use; helpers below only run inside parse().
+let ts = undefined as unknown as typeof TS
+
+function bindTypeScript(): typeof TS {
+  ts ??= loadTypeScript()
+  return ts
+}
 
 export interface RepositoryLanguageParser {
   readonly parser_id: string
@@ -19,27 +29,27 @@ export function symbolId(path: string, qualifiedName: string, startLine: number)
   return `sym_${createHash('sha256').update(`${path}\0${qualifiedName}\0${startLine}`).digest('hex').slice(0, 24)}`
 }
 
-function lineOf(source: ts.SourceFile, position: number): number {
+function lineOf(source: TS.SourceFile, position: number): number {
   return source.getLineAndCharacterOfPosition(position).line + 1
 }
 
-function exported(node: ts.Node): boolean {
+function exported(node: TS.Node): boolean {
   return Boolean(ts.canHaveModifiers(node) && ts.getModifiers(node)?.some((modifier) =>
     modifier.kind === ts.SyntaxKind.ExportKeyword || modifier.kind === ts.SyntaxKind.DefaultKeyword))
 }
 
-function declarationName(node: ts.NamedDeclaration): string | undefined {
+function declarationName(node: TS.NamedDeclaration): string | undefined {
   return node.name && ts.isIdentifier(node.name) ? node.name.text : undefined
 }
 
-function scriptKind(path: string): ts.ScriptKind {
+function scriptKind(path: string): TS.ScriptKind {
   if (/\.tsx$/i.test(path)) return ts.ScriptKind.TSX
   if (/\.jsx$/i.test(path)) return ts.ScriptKind.JSX
   if (/\.[cm]?js$/i.test(path)) return ts.ScriptKind.JS
   return ts.ScriptKind.TS
 }
 
-function importBindings(clause: ts.ImportClause | undefined) {
+function importBindings(clause: TS.ImportClause | undefined) {
   const bindings: Array<{ imported: string; local: string }> = []
   if (!clause) return bindings
   if (clause.name) bindings.push({ imported: 'default', local: clause.name.text })
@@ -69,19 +79,22 @@ export function dedupe<T>(values: T[], key: (value: T) => string): T[] {
 
 /** TypeScript-compiler AST Adapter; no source text or literal values cross its Interface. */
 export class TypeScriptRepositoryParser implements RepositoryLanguageParser {
-  readonly parser_id = `typescript-ast@${ts.version}:v1`
+  get parser_id(): string {
+    return `typescript-ast@${bindTypeScript().version}:v1`
+  }
 
   supports(path: string): boolean {
     return /\.[cm]?[jt]sx?$/i.test(path)
   }
 
   parse(input: { path: string; content: string; content_digest: `sha256:${string}`; bytes: number }): RepositoryIntelligenceFile {
+    bindTypeScript()
     const source = ts.createSourceFile(input.path, input.content, ts.ScriptTarget.Latest, true, scriptKind(input.path))
     const symbols: RepositorySymbol[] = []
     const imports: RepositoryImport[] = []
     const calls: RepositoryCall[] = []
 
-    const addSymbol = (node: ts.NamedDeclaration, kind: RepositorySymbol['kind'], parentName?: string) => {
+    const addSymbol = (node: TS.NamedDeclaration, kind: RepositorySymbol['kind'], parentName?: string) => {
       const name = declarationName(node)
       if (!name) return
       const qualifiedName = parentName ? `${parentName}.${name}` : name
@@ -97,7 +110,7 @@ export class TypeScriptRepositoryParser implements RepositoryLanguageParser {
       })
     }
 
-    const visit = (node: ts.Node, className?: string) => {
+    const visit = (node: TS.Node, className?: string) => {
       if (ts.isFunctionDeclaration(node)) addSymbol(node, 'function')
       else if (ts.isClassDeclaration(node)) {
         addSymbol(node, 'class')

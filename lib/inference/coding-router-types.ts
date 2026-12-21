@@ -26,6 +26,8 @@ export type CodingRouterTask = 'complete' | 'edit' | 'agent' | 'reason' | 'multi
 export type CodingRouterBrainStatus = 'live' | 'timeout' | 'error' | 'skipped'
 export type CodingModelRung = 'efficient' | 'frontier'
 
+export type CodingRouterCacheStatus = 'hit' | 'miss'
+
 export type CodingRouteDecision = {
   publicId: CodingAutoPublicId
   objective: CodingRouterObjective
@@ -41,6 +43,8 @@ export type CodingRouteDecision = {
   sessionId: string
   escalated: boolean
   struggling: boolean
+  cache: CodingRouterCacheStatus
+  provider: string | null
 }
 
 export function zeroNeeds(): CodingNeedVector {

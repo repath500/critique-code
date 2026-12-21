@@ -8,13 +8,14 @@ import { authorExpectedEffectSchema, type AuthorExpectedEffect, type AuthorRequi
 import { buildWorkingTreeCapsule } from '../change-capsule/index.ts'
 import { isReadOnlyQuestion } from './author-engine/conversation-intake.ts'
 import { compileAuthorTask } from './author-engine/task-compiler.ts'
-import { runLocalCritiqueCodeAuthor, type CritiqueCodeLocalAuthorResult } from './critique-code-local-author.ts'
+import { runLocalCritiqueCodeAuthor, type AuthorTurnObservedSnapshot, type CritiqueCodeLocalAuthorResult } from './critique-code-local-author.ts'
 import { parseCritiqueCodeModels } from './critique-code-kernel.ts'
 import type { PiCheckLedgerEntry } from './pi-check-tool.ts'
 import type { PiKernelDriver, PiProviderGeneration } from './pi-session-harness.ts'
 import type { AuthorPlanRecord, PlanRiskSignal } from './author-engine/plan-controller.ts'
 import type { AuthorValidationExecution, AuthorValidationStep } from './author-engine/validation-scheduler.ts'
-import { FileSessionOpsStore, type CostEntry } from './critique-code-session-ops.ts'
+import { decideNextAuthorTurn } from './author-engine/turn-scheduler.ts'
+import { FileSessionOpsStore, summarizeCostLedger, type CostEntry } from './critique-code-session-ops.ts'
 import { defaultCritiqueCodeStoreRoot } from './critique-code-report-store.ts'
 
 export type HeadlessAuthorTask = {
@@ -32,6 +33,9 @@ export type HeadlessAuthorTask = {
     max_review_cycles?: number
     max_repair_attempts_per_finding?: number
     timeout_ms?: number
+    max_cost_usd?: number
+    cost_headroom_usd?: number
+    strict_cost_cap?: boolean
   }
   store_root?: string
 }
@@ -54,7 +58,16 @@ export type HeadlessAuthorArtifact = {
   repairs: unknown[]
   costs: CostEntry[]
   generations: PiProviderGeneration[]
-  generation_accounting: { complete: boolean; rows: PiProviderGeneration[] }
+  generation_accounting: {
+    complete: boolean
+    rows: PiProviderGeneration[]
+    known_cost_usd?: number
+    unpriced_calls?: number
+    unreconciled_calls?: number
+    cache_read_tokens?: number
+    cache_write_tokens?: number
+    outer_prompts?: number
+  }
   patch: { changed_paths: string[]; files: number }
   termination: 'complete' | 'blocked' | 'timeout' | 'budget' | 'model_error' | 'infrastructure_error' | 'incomplete'
   completion_basis: 'verified' | 'user_override' | 'blocked' | 'not_applicable' | 'unverified'
@@ -90,13 +103,17 @@ export async function runHeadlessAuthor(input: {
     regressions?: readonly string[]
     limitations?: readonly string[]
   }>
+  signal?: AbortSignal
   now?: () => Date
 }): Promise<HeadlessAuthorArtifact> {
+  const requestedExpectedEffect = input.task.expected_effect
+  const readOnly = requestedExpectedEffect === 'read_only'
+    || (!requestedExpectedEffect && !input.task.acceptance_criteria?.length && isReadOnlyQuestion(input.task.intent))
   const task = {
     ...input.task,
     acceptance_criteria: [...(input.task.acceptance_criteria ?? [])],
     constraints: [...(input.task.constraints ?? [])],
-    expected_effect: authorExpectedEffectSchema.parse(input.task.expected_effect ?? 'mutation_required'),
+    expected_effect: authorExpectedEffectSchema.parse(requestedExpectedEffect ?? (readOnly ? 'read_only' : 'mutation_required')),
   }
   const modelPolicyLimitations: string[] = []
   let resolvedAuthorModels = task.author_models
@@ -124,8 +141,48 @@ export async function runHeadlessAuthor(input: {
     expected_effect: task.expected_effect,
   })
   const turns = Math.max(1, Math.min(task.budgets?.max_turns ?? 8, 64))
-  const readOnly = !task.expected_effect && !task.acceptance_criteria?.length && isReadOnlyQuestion(task.intent)
-  const lines = readOnly ? [task.intent] : [task.intent, ...Array.from({ length: Math.max(0, turns - 1) }, () => 'Continue from the controller context and finish the implementation.'), '/done']
+  let previousWorkspaceDigest: string | undefined
+  let previousFailureSignature: string | undefined
+  let recoveryAttempts = 0
+  const schedulerLimitations: string[] = []
+  let schedulerStop: HeadlessAuthorArtifact['termination'] | undefined
+  const nextTurn = async (initial: AuthorTurnObservedSnapshot): Promise<string | undefined> => {
+    const decide = (turn: AuthorTurnObservedSnapshot, passed?: boolean) => {
+      const signature = passed === false ? JSON.stringify([
+        turn.requirements.filter(req => req.status !== 'verified').map(req => [req.id, req.failure]),
+        turn.validation_limitations.at(-1),
+      ]) : undefined
+      const decision = decideNextAuthorTurn({
+        ...turn,
+        turns_used: turn.outer_prompts,
+        expected_effect: task.expected_effect,
+        max_turns: turns,
+        previous_workspace_digest: previousWorkspaceDigest,
+        validation_ran: passed !== undefined,
+        validation_passed: passed,
+        regressions: turn.regressions.map(item => JSON.stringify(item)),
+        last_failure_signature: signature,
+        previous_failure_signature: previousFailureSignature,
+        recovery_attempts: recoveryAttempts,
+      })
+      if (passed !== undefined) previousFailureSignature = signature
+      return decision
+    }
+    let decision = decide(initial)
+    if (decision.action === 'validate') {
+      const { passed, snapshot } = await initial.run_validation()
+      decision = decide(snapshot, passed)
+    }
+    previousWorkspaceDigest = initial.workspace_digest
+    if (decision.action === 'finalize') return '/done'
+    if (decision.action === 'stop') {
+      schedulerLimitations.push(decision.reason)
+      schedulerStop = decision.status === 'cancelled' ? 'incomplete' : decision.status
+      return undefined
+    }
+    if (decision.action === 'recover') recoveryAttempts++
+    return 'prompt' in decision ? decision.prompt : undefined
+  }
   const ops = new FileSessionOpsStore(storeRoot)
   await ops.load()
   const priorCostKeys = new Set(ops.state().costs.map((entry) => `${entry.call_id ?? ''}:${entry.at}:${entry.input_tokens}:${entry.output_tokens}`))
@@ -155,7 +212,12 @@ export async function runHeadlessAuthor(input: {
           max_creates: task.budgets?.max_creates ?? 20,
         },
       }),
-      lines,
+      lines: [task.intent],
+      next_author_turn: nextTurn,
+      ...(input.signal ? { abort_signal: input.signal } : {}),
+      ...(task.budgets?.max_cost_usd !== undefined ? { max_cost_usd: task.budgets.max_cost_usd } : {}),
+      ...(task.budgets?.cost_headroom_usd !== undefined ? { cost_headroom_usd: task.budgets.cost_headroom_usd } : {}),
+      ...(task.budgets?.strict_cost_cap !== undefined ? { strict_cost_cap: task.budgets.strict_cost_cap } : {}),
       now,
       stdout: silent,
       stderr: silent,
@@ -174,6 +236,7 @@ export async function runHeadlessAuthor(input: {
     limitations.push(error instanceof Error ? error.message : String(error))
     result = { kind: 'session_ended', reason: 'exit', finalization: 'incomplete', limitation: limitations[0] }
   }
+  limitations.push(...schedulerLimitations)
   const session = result.kind === 'session_ended' ? result.session : undefined
   let final: `sha256:${string}` | undefined = session?.current_workspace_digest as `sha256:${string}` | undefined
   let changedPaths: string[] = session?.changed_paths ? [...session.changed_paths] : []
@@ -198,6 +261,8 @@ export async function runHeadlessAuthor(input: {
       call_id: entry.call_id as `picall_${string}`,
       session_id: 'unknown',
       phase: entry.phase ?? 'author',
+      ...(entry.role ? { role: entry.role } : {}),
+      ...(entry.parent_session_id ? { parent_session_id: entry.parent_session_id } : {}),
       provider: entry.model.split('/')[0] ?? 'unknown',
       model: entry.model,
       ...(entry.provider_generation_id ? { provider_generation_id: entry.provider_generation_id } : {}),
@@ -206,8 +271,11 @@ export async function runHeadlessAuthor(input: {
       usage: {
         input_tokens: entry.input_tokens,
         output_tokens: entry.output_tokens,
-        reasoning_tokens: 0,
+        reasoning_tokens: entry.reasoning_tokens ?? 0,
+        ...(entry.cache_read_tokens ? { cache_read_tokens: entry.cache_read_tokens } : {}),
+        ...(entry.cache_write_tokens ? { cache_write_tokens: entry.cache_write_tokens } : {}),
         ...(entry.cost_usd === undefined ? {} : { cost_usd: entry.cost_usd }),
+        ...(entry.cost_status ? { cost_status: entry.cost_status } : {}),
       },
       source: entry.accounting === 'reconciled' ? 'provider_response' : 'local_fallback',
       accounting: entry.accounting ?? 'unreconciled',
@@ -215,6 +283,8 @@ export async function runHeadlessAuthor(input: {
   const authoritativeGenerations = generationRows.length > 0 && generationRows.every((row) => row.accounting === 'reconciled'
     && Boolean(row.provider_generation_id)
     && row.source !== 'local_fallback')
+  const costSummary = summarizeCostLedger(costs)
+  const spendSummary = result.kind === 'session_ended' ? result.spend_summary : undefined
   if (generationRows.length === 0) limitations.push('No provider generation records were captured; usage and cost are unavailable for this run.')
   else if (!authoritativeGenerations) limitations.push('At least one provider generation lacks an authoritative provider identity/receipt; cost is unavailable as a complete benchmark metric.')
   const validations = session?.requirements.flatMap((requirement) => requirement.validations) ?? []
@@ -236,9 +306,18 @@ export async function runHeadlessAuthor(input: {
     repairs: result.kind === 'session_ended' ? (result.repairs ?? []) : [],
     generations: generationRows,
     costs,
-    generation_accounting: { complete: authoritativeGenerations, rows: generationRows },
+    generation_accounting: {
+      complete: authoritativeGenerations,
+      rows: generationRows,
+      known_cost_usd: spendSummary?.known_cost_usd ?? costSummary.confirmed_cost_usd,
+      unpriced_calls: spendSummary?.unpriced_calls ?? costSummary.unpriced_calls,
+      unreconciled_calls: spendSummary?.unreconciled_calls ?? costSummary.unreconciled_calls,
+      cache_read_tokens: spendSummary?.total_usage.cache_read_tokens ?? costSummary.cache_read_tokens,
+      cache_write_tokens: spendSummary?.total_usage.cache_write_tokens ?? costSummary.cache_write_tokens,
+      ...(result.kind === 'session_ended' && result.outer_prompts !== undefined ? { outer_prompts: result.outer_prompts } : {}),
+    },
     patch: { changed_paths: changedPaths, files: changedPaths.length },
-    termination: classify(result),
+    termination: schedulerStop ?? classify(result),
     completion_basis: result.kind === 'session_ended'
       ? result.completion_basis ?? (readOnly && result.finalization === 'complete' ? 'not_applicable' : 'unverified')
       : 'unverified',

@@ -15,6 +15,7 @@ import type { AuthorRepositoryContext } from './repository-context.ts'
 import { bindRequirementProof, type RequirementProofBinding } from './proof-binder.ts'
 import type { CheckRequestController, CheckRequestOutcome, PiCheckToolResult } from '../pi-check-tool.ts'
 import { authorRequirementEvidenceId } from './evidence-bridge.ts'
+import { runCheckDag } from '../check-dag-runner.ts'
 
 export type AuthorValidationTier = 'mutation_integrity' | 'focused_requirement' | 'affected_regression' | 'project_regression' | 'deep_falsification'
 
@@ -104,6 +105,126 @@ function stepId(input: Pick<AuthorValidationStep, 'tier' | 'requirement_ids' | '
   return `${input.tier}:${input.capability}:${input.requirement_ids.join(',')}:${input.target_paths.join(',')}:${input.target_symbols.join(',')}`
 }
 
+const REQUIREMENT_STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'when', 'must', 'should', 'will',
+  'add', 'allow', 'ensure', 'make', 'keep', 'preserve', 'support', 'return', 'value', 'behavior',
+  'behaviour', 'existing', 'new', 'change', 'test', 'tests', 'spec', 'src', 'lib',
+])
+
+function pathStem(filePath: string): string {
+  const base = filePath.split('/').at(-1) ?? filePath
+  return base.replace(/\.(?:test|spec)\.[^.]+$/i, '').replace(/\.[^.]+$/, '').toLowerCase()
+}
+
+function requirementTokens(requirement: AuthorRequirement): string[] {
+  const raw = `${requirement.description} ${requirement.surfaces.join(' ')} ${requirement.symbols.join(' ')}`
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((token) => token.length >= 3 && !REQUIREMENT_STOP_WORDS.has(token))
+  return [...new Set(raw)]
+}
+
+function symbolsForRequirement(
+  requirement: AuthorRequirement,
+  repository?: AuthorRepositoryContext,
+): string[] {
+  if (!repository?.symbols.length) return []
+  const explicit = new Set(requirement.symbols)
+  if (explicit.size > 0) {
+    const exact = repository.symbols
+      .filter((symbol) => explicit.has(symbol.name) || explicit.has(symbol.qualified_name))
+      .slice(0, 10)
+      .map((symbol) => symbol.qualified_name)
+    if (exact.length > 0) return exact
+  }
+  const lower = requirement.description.toLowerCase()
+  return repository.symbols
+    .filter((symbol) => symbol.name.length >= 4 && lower.includes(symbol.name.toLowerCase()))
+    .slice(0, 10)
+    .map((symbol) => symbol.qualified_name)
+}
+
+export function rankTestsForRequirement(input: {
+  requirement: AuthorRequirement
+  repository?: AuthorRepositoryContext
+  plan?: AuthorPlanRecord
+  changed_paths: readonly string[]
+  max_tests?: number
+}): {
+  focused_tests: string[]
+  reasons_by_test: Map<string, string[]>
+  has_requirement_specific_match: boolean
+} {
+  const plannedTests = new Set(
+    (input.plan?.requirement_steps ?? [])
+      .filter((step) => step.requirement_ids.includes(input.requirement.id))
+      .flatMap((step) => step.expected_tests),
+  )
+  const candidates = new Map<string, { score: number; specific: boolean; reasons: string[]; baseScore: number }>()
+  const ensure = (path: string, baseScore = 0) => {
+    const existing = candidates.get(path)
+    if (existing) return existing
+    const created = { score: baseScore / 10, specific: false, reasons: [] as string[], baseScore }
+    candidates.set(path, created)
+    return created
+  }
+  for (const planned of plannedTests) {
+    const entry = ensure(planned, 0)
+    entry.score += 100
+    entry.specific = true
+    entry.reasons.push('planned')
+  }
+  const reqTokens = requirementTokens(input.requirement)
+  const reqSymbols = new Set(input.requirement.symbols.map((symbol) => symbol.toLowerCase()))
+  const surfaceStems = new Set([
+    ...input.requirement.surfaces.map((surface) => surface.toLowerCase()),
+    ...input.changed_paths.map(pathStem),
+  ].filter(Boolean))
+
+  for (const item of input.repository?.relevant_tests ?? []) {
+    const entry = ensure(item.path, item.score)
+    const lowerPath = item.path.toLowerCase()
+    const stem = pathStem(item.path)
+    const reasonsLower = item.reasons.map((reason) => reason.toLowerCase())
+    const hasSymbolEdge = reasonsLower.some((reason) => reason.includes('test-to-symbol') || reason.includes('symbol'))
+    const symbolNameHit = [...reqSymbols].some((symbol) =>
+      reasonsLower.some((reason) => reason.includes(symbol)) || lowerPath.includes(symbol))
+    if (hasSymbolEdge && (reqSymbols.size === 0 || symbolNameHit)) {
+      entry.score += 60
+      entry.specific = true
+      entry.reasons.push('test-to-symbol')
+    } else if (symbolNameHit) {
+      entry.score += 45
+      entry.specific = true
+      entry.reasons.push('symbol-match')
+    }
+    if (stem && surfaceStems.has(stem)) {
+      entry.score += 25
+      entry.specific = true
+      entry.reasons.push('path-stem')
+    }
+    const tokenHits = reqTokens.filter((token) => lowerPath.includes(token)).length
+    if (tokenHits > 0) {
+      entry.score += Math.min(30, tokenHits * 10)
+      entry.specific = true
+      entry.reasons.push('token-overlap')
+    }
+  }
+
+  const ranked = [...candidates.entries()]
+    .filter(([, meta]) => meta.specific)
+    .sort(([leftPath, left], [rightPath, right]) =>
+      right.score - left.score || right.baseScore - left.baseScore || leftPath.localeCompare(rightPath))
+  const cap = Math.max(1, input.max_tests ?? 8)
+  const selected = ranked.slice(0, cap)
+  const reasonsByTest = new Map(selected.map(([path, meta]) => [path, meta.reasons]))
+  return {
+    focused_tests: selected.map(([path]) => path),
+    reasons_by_test: reasonsByTest,
+    has_requirement_specific_match: selected.length > 0,
+  }
+}
+
 /** Controller policy for incremental and differential validation. */
 export function scheduleAuthorValidation(input: {
   requirements: readonly AuthorRequirement[]
@@ -113,6 +234,7 @@ export function scheduleAuthorValidation(input: {
   changed_paths: readonly string[]
   high_risk?: boolean
   failed_attempts?: number
+  max_tests_per_requirement?: number
 }): AuthorValidationSchedule {
   const steps: AuthorValidationStep[] = []
   const unavailableObligations: AuthorValidationSchedule['unavailable_obligations'] = []
@@ -124,9 +246,37 @@ export function scheduleAuthorValidation(input: {
     }
     limitations.push(reason)
   }
+  const regressionTier = (tier: AuthorValidationTier) => tier === 'affected_regression' || tier === 'project_regression'
+  const canonicalTarget = (step: Omit<AuthorValidationStep, 'step_id'>): string => JSON.stringify([
+    step.capability,
+    [...new Set(step.target_paths)].sort(),
+    [...new Set(step.target_symbols)].sort(),
+    [...new Set(step.target_tests)].sort(),
+    [...new Set(step.requirement_ids)].sort(),
+  ])
   const add = (step: Omit<AuthorValidationStep, 'step_id'>) => {
     const id = stepId(step)
-    if (!steps.some((candidate) => candidate.step_id === id)) steps.push({ ...step, step_id: id })
+    if (steps.some((candidate) => candidate.step_id === id)) return
+    if (regressionTier(step.tier)) {
+      // Affected and project regression can resolve to the exact same
+      // capability and canonical target. Run that work once, keeping the
+      // stronger tier, the required flag, and both tier reasons.
+      const signature = canonicalTarget(step)
+      const index = steps.findIndex((candidate) => regressionTier(candidate.tier) && canonicalTarget(candidate) === signature)
+      if (index >= 0) {
+        const existing = steps[index]!
+        const merged: AuthorValidationStep = {
+          ...existing,
+          tier: existing.tier === 'project_regression' || step.tier === 'project_regression' ? 'project_regression' : 'affected_regression',
+          required: existing.required || step.required,
+          reason: `${existing.reason} ${step.reason} (deduplicated: ${existing.tier} and ${step.tier} resolve to the same ${step.capability} target.)`,
+        }
+        merged.step_id = stepId(merged)
+        steps[index] = merged
+        return
+      }
+    }
+    steps.push({ ...step, step_id: id })
   }
   const integrity = firstAvailable(input.manifest, ['search.structural', 'typecheck.native', 'lint.native'])
   if (integrity) add({
@@ -140,15 +290,28 @@ export function scheduleAuthorValidation(input: {
       continue
     }
     const capability = pair.capability
-    const symbols = input.repository?.symbols.filter((symbol) =>
-      requirement.description.toLowerCase().includes(symbol.name.toLowerCase())).slice(0, 10).map((symbol) => symbol.qualified_name) ?? []
-    const tests = input.repository?.relevant_tests.slice(0, 20).map((test) => test.path) ?? []
+    const symbols = symbolsForRequirement(requirement, input.repository)
+    const ranked = rankTestsForRequirement({
+      requirement,
+      repository: input.repository,
+      plan: input.plan,
+      changed_paths: input.changed_paths,
+      max_tests: input.max_tests_per_requirement,
+    })
+    const tests = ranked.focused_tests
+    if (!ranked.has_requirement_specific_match && (input.repository?.relevant_tests.length ?? 0) > 0) {
+      limitations.push(`No requirement-specific test identified for ${requirement.id}; propose a small behavior test before relying on focused validation.`)
+    }
     const semantics = pair.proof_semantics
+    const rankedSummary = tests.slice(0, 3).map((testPath) => `${testPath}[${(ranked.reasons_by_test.get(testPath) ?? []).join('+')}]`).join(', ')
     add({
       tier: 'focused_requirement', requirement_ids: [requirement.id], capability, operation: operationByCapability[capability],
       proof_semantics: semantics, target_paths: [...new Set([...input.changed_paths, ...tests])].slice(0, 100), target_symbols: symbols, target_tests: tests,
       expected_observation: `Demonstrate required outcome: ${requirement.description}`,
-      reason: `Controller-mapped proof for ${requirement.description}`, required: true,
+      reason: rankedSummary
+        ? `Controller-mapped proof for ${requirement.description} (tests: ${rankedSummary})`
+        : `Controller-mapped proof for ${requirement.description}`,
+      required: true,
     })
   }
   const regression = firstAvailable(input.manifest, ['test.project', 'typecheck.native', 'lint.native'])
@@ -219,11 +382,18 @@ export async function executeAuthorValidationSchedule(input: {
   /** Optional controller adapter for baseline/candidate checks. It receives
    * the exact controller-authored request; callers must enforce identical
    * tool/environment policy and return `inconclusive` when they cannot. */
-  differential?: (request: CheckRequest, step: AuthorValidationStep) => Promise<{
+  differential?: (
+    request: CheckRequest,
+    step: AuthorValidationStep,
+    options?: { candidate_outcome?: Promise<CheckRequestOutcome> },
+  ) => Promise<{
     status: 'compared' | 'inconclusive'
     regressions?: readonly string[]
     limitations?: readonly string[]
   }>
+  /** Maximum concurrently executing validation steps. Default 4; 1 restores
+   * strictly sequential execution (including baseline-after-candidate). */
+  concurrency?: number
   now?: () => Date
 }): Promise<{
   entries: AuthorValidationExecution[]
@@ -236,7 +406,11 @@ export async function executeAuthorValidationSchedule(input: {
   const entries: AuthorValidationExecution[] = []
   const validations: RequirementProofBinding['record'][] = []
   const limitations = [...input.schedule.limitations]
-  for (const step of input.schedule.steps) {
+  const concurrency = Math.max(1, Math.floor(input.concurrency ?? 4))
+  type StepRun = { entry: AuthorValidationExecution; validations: RequirementProofBinding['record'][]; limitations: string[] }
+  const runStep = async (step: AuthorValidationStep): Promise<StepRun> => {
+    const stepValidations: RequirementProofBinding['record'][] = []
+    const stepLimitations: string[] = []
     const request = checkRequestSchema.parse({
       schema_version: 'critique.check-request.v1',
       request_id: requestId(step, input.workspace_digest),
@@ -252,8 +426,24 @@ export async function executeAuthorValidationSchedule(input: {
       expected_observation: step.expected_observation,
       budget_class: budgetClass(step.tier),
     })
+    const needsDifferential = step.tier === 'affected_regression'
+      || step.tier === 'project_regression'
+      || step.tier === 'deep_falsification'
+    type DifferentialAttempt = { ok: true; value: Awaited<ReturnType<NonNullable<typeof input.differential>>> } | { ok: false; error: unknown }
+    // Execute the candidate check once and forward its promise to the
+    // differential adapter so it can overlap baseline execution without
+    // running the candidate test suite a second time.
+    const candidatePromise = input.controller.execute(structuredClone(request))
+    // Prevent an unhandled rejection if differential fails before awaiting.
+    candidatePromise.catch(() => undefined)
+    const startDifferential = (): Promise<DifferentialAttempt> => input.differential!(
+      structuredClone(request),
+      step,
+      { candidate_outcome: candidatePromise },
+    ).then((value) => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }))
+    const overlapped = needsDifferential && input.differential && concurrency > 1 ? startDifferential() : undefined
     try {
-      const outcome = await input.controller.execute(structuredClone(request))
+      const outcome = await candidatePromise
       const response: PiCheckToolResult = {
         request_id: request.request_id,
         check_id: outcome.result.check_id,
@@ -271,7 +461,7 @@ export async function executeAuthorValidationSchedule(input: {
       for (const requirementId of step.requirement_ids) {
         const requirement = requirementMap.get(requirementId)
         if (!requirement) {
-          limitations.push(`Scheduled validation referenced unknown requirement ${requirementId}.`)
+          stepLimitations.push(`Scheduled validation referenced unknown requirement ${requirementId}.`)
           continue
         }
         const evidenceId = input.task && outcome.resolved_check
@@ -296,12 +486,9 @@ export async function executeAuthorValidationSchedule(input: {
           now,
         })
         bindings.push(binding)
-        validations.push(binding.record)
+        stepValidations.push(binding.record)
       }
       let differential: AuthorValidationExecution['differential']
-      const needsDifferential = step.tier === 'affected_regression'
-        || step.tier === 'project_regression'
-        || step.tier === 'deep_falsification'
       if (needsDifferential && !input.differential) {
         // Do not silently treat a candidate-only green run as a regression
         // proof.  Advisory affected checks remain useful evidence, while a
@@ -312,30 +499,48 @@ export async function executeAuthorValidationSchedule(input: {
           regressions: [],
           limitations: ['No controller differential adapter was available; baseline/candidate attribution is inconclusive.'],
         }
-        limitations.push(...differential.limitations)
+        stepLimitations.push(...differential.limitations)
       } else if (input.differential && needsDifferential) {
-        try {
-          const compared = await input.differential(structuredClone(request), step)
+        const attempt = await (overlapped ?? startDifferential())
+        if (attempt.ok) {
           differential = {
-            status: compared.status,
-            regressions: [...new Set(compared.regressions ?? [])],
-            limitations: [...new Set(compared.limitations ?? [])],
+            status: attempt.value.status,
+            regressions: [...new Set(attempt.value.regressions ?? [])],
+            limitations: [...new Set(attempt.value.limitations ?? [])],
           }
-          limitations.push(...differential.limitations)
-        } catch (error) {
+        } else {
           differential = {
             status: 'inconclusive', regressions: [],
-            limitations: [`Differential validation could not be completed: ${error instanceof Error ? error.message : String(error)}`],
+            limitations: [`Differential validation could not be completed: ${attempt.error instanceof Error ? attempt.error.message : String(attempt.error)}`],
           }
-          limitations.push(...differential.limitations)
         }
+        stepLimitations.push(...differential.limitations)
       }
-      entries.push({ step, request, response, outcome, bindings, ...(differential ? { differential } : {}) })
+      return {
+        entry: { step, request, response, outcome, bindings, ...(differential ? { differential } : {}) },
+        validations: stepValidations,
+        limitations: stepLimitations,
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      entries.push({ step, request, bindings: [], error: message })
-      if (step.required) limitations.push(`Scheduled ${step.tier} validation failed: ${message}`)
+      if (step.required) stepLimitations.push(`Scheduled ${step.tier} validation failed: ${message}`)
+      return { entry: { step, request, bindings: [], error: message }, validations: stepValidations, limitations: stepLimitations }
     }
+  }
+  // Steps are independent controller-authored checks: run them with bounded
+  // concurrency and merge results back in schedule order.
+  const settled = await runCheckDag({
+    items: input.schedule.steps,
+    getId: (_step, index) => String(index),
+    concurrency,
+    execute: (step) => runStep(step),
+  })
+  for (const result of settled) {
+    if (result.status === 'rejected') throw result.error
+    if (result.status !== 'fulfilled') continue
+    entries.push(result.value.entry)
+    validations.push(...result.value.validations)
+    limitations.push(...result.value.limitations)
   }
   const requiredFailures = [
     ...input.schedule.unavailable_obligations.filter((item) => item.required).map((item) => item.obligation_id),

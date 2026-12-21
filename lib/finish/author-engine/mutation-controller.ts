@@ -47,6 +47,14 @@ export class AuthorMutationController {
   state(): AuthorWorkspaceState { return structuredClone(this.#state) }
   sequence(): number { return this.#sequence }
 
+  /** Advances the controller baseline when the workspace boundary rebases its
+   * own digest without a content mutation (e.g. git metadata drift). */
+  rebase(input: { expected_before_digest: string; after: AuthorWorkspaceState }): boolean {
+    if (input.expected_before_digest !== this.#state.digest) return false
+    this.#state = structuredClone(input.after)
+    return true
+  }
+
   async recordMutation(input: {
     source: AuthorMutationSource
     before: AuthorWorkspaceState

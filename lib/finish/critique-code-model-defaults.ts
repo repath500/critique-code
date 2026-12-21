@@ -13,7 +13,7 @@ import {
 } from './critique-code-runtime-config.ts'
 
 /** OpenRouter GA DeepSeek V4.1 Flash. Pi model_id is provider/id. */
-export const DEFAULT_OPENROUTER_MODEL_ID = 'deepseek/deepseek-v4.1-flash'
+export const DEFAULT_OPENROUTER_MODEL_ID = 'deepseek/deepseek-v4.1-flash-1214'
 export const DEFAULT_OPENROUTER_PI_MODEL_ID = `openrouter/${DEFAULT_OPENROUTER_MODEL_ID}`
 
 export const DEFAULT_OPENROUTER_MODEL: SpecialistModelIdentity = {
@@ -179,4 +179,15 @@ export function settingsFromSelection(input: {
 export function routeForModel(model: SpecialistModelIdentity): CritiqueCodeProviderRoute {
   if (model.provider === 'critique') return 'critique-inference'
   return CRITIQUE_CODE_PROVIDER_ROUTES.find((route) => route === model.provider) ?? 'custom-openai'
+}
+
+/** Known context window sizes for accurate `/context` budget reporting. */
+export function contextWindowForModel(modelId: string): number {
+  const lower = modelId.toLowerCase()
+  if (/gpt-6\.\d/.test(lower)) return 1_050_000
+  if (/gemini-4|deepseek-v4|minimax-m3\.1|minimax-m4|glm-5\.|qwen4|step-5|muse-/.test(lower)) return 1_048_576
+  if (/claude-(?:opus|sonnet|haiku|fable)-5|critique\/auto/.test(lower)) return 1_000_000
+  if (/grok-4[.-](?:5|6|7)/.test(lower)) return 500_000
+  if (/kimi-k2\.7|seed-2|nemotron-3|ling-3/.test(lower)) return 262_144
+  return 200_000
 }

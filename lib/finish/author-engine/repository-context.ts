@@ -10,7 +10,7 @@ import type { ChangeCapsule } from '../../change-capsule/index.ts'
 import { RepositoryIntelligenceBuilder, repositoryKey } from '../repository-intelligence-builder.ts'
 import { GitRepositoryFileInventory, type RepositoryFileInventory } from '../repository-capability-scanner.ts'
 import { LocalRepositorySourceAdapter } from '../repository-intelligence-source.ts'
-import { MemoryRepositoryIntelligenceStore } from '../repository-intelligence-store.ts'
+import { MemoryRepositoryIntelligenceStore, type RepositoryIntelligenceStore } from '../repository-intelligence-store.ts'
 import { RepositoryIntelligenceQueries, type ReferenceLocation, type DependencyNeighborhood, type SymbolLocation } from '../repository-intelligence-query.ts'
 import { buildAuthorRepositoryMap, type AuthorRepositoryMap } from './repository-map.ts'
 
@@ -41,16 +41,32 @@ export type AuthorRepositoryContext = {
  */
 export class AuthorRepositoryContextBuilder {
   readonly #builder: RepositoryIntelligenceBuilder
-  constructor(options: { max_files?: number; max_total_bytes?: number } = {}) {
+  readonly #store: RepositoryIntelligenceStore & { flush?: () => Promise<void> }
+  constructor(options: {
+    max_files?: number
+    max_total_bytes?: number
+    /**
+     * Where parse results live between builds. Defaults to session memory. A
+     * persistent store only changes what can be reused: every build still
+     * re-verifies each selected file's current content digest.
+     */
+    store?: RepositoryIntelligenceStore & { flush?: () => Promise<void> }
+  } = {}) {
     const maxFiles = options.max_files ?? 10_000
+    this.#store = options.store ?? new MemoryRepositoryIntelligenceStore()
     this.#builder = new RepositoryIntelligenceBuilder({
       source: new LocalRepositorySourceAdapter({
         inventory: new BoundedGitInventory(maxFiles),
         max_files: maxFiles,
         max_total_bytes: options.max_total_bytes ?? 1_000_000_000,
       }),
-      store: new MemoryRepositoryIntelligenceStore(),
+      store: this.#store,
     })
+  }
+
+  /** Publishes any unsaved parse results. Safe to call more than once; never throws. */
+  async flush(): Promise<void> {
+    await this.#store.flush?.().catch(() => {})
   }
 
   async build(input: Omit<Parameters<typeof buildAuthorRepositoryContext>[0], 'intelligence_builder'>): Promise<AuthorRepositoryContext> {
@@ -117,19 +133,26 @@ async function literalPathHits(input: {
   tokens: readonly string[]
   max_files: number
 }): Promise<RankedPath[]> {
+  if (input.tokens.length === 0) return []
+  const candidates = [...input.paths].sort().slice(0, input.max_files).filter((path) => /\.[A-Za-z0-9]+$/.test(path))
   const hits: RankedPath[] = []
-  for (const path of [...input.paths].sort().slice(0, input.max_files)) {
-    if (!/\.[A-Za-z0-9]+$/.test(path)) continue
-    let content: string
-    try {
-      content = await readFile(resolve(input.repository_root, path), 'utf8')
-    } catch {
-      continue
+  const batchSize = 16
+  for (let i = 0; i < candidates.length; i += batchSize) {
+    const batch = candidates.slice(i, i + batchSize)
+    const results = await Promise.all(batch.map(async (path) => {
+      try {
+        const content = await readFile(resolve(input.repository_root, path), 'utf8')
+        const lower = content.toLowerCase()
+        const matched = input.tokens.filter((token) => lower.includes(token))
+        if (matched.length === 0) return undefined
+        return rankedPath(path, input.tokens, 10, matched.map((token) => `literal:${token}`))
+      } catch {
+        return undefined
+      }
+    }))
+    for (const hit of results) {
+      if (hit) hits.push(hit)
     }
-    const lower = content.toLowerCase()
-    const matched = input.tokens.filter((token) => lower.includes(token))
-    if (matched.length === 0) continue
-    hits.push(rankedPath(path, input.tokens, 10, matched.map((token) => `literal:${token}`)))
   }
   return hits
 }
@@ -147,9 +170,10 @@ export async function buildAuthorRepositoryContext(input: {
   max_files?: number
   max_results?: number
   intelligence_builder?: RepositoryIntelligenceBuilder
+  existing_map?: AuthorRepositoryMap
 }): Promise<AuthorRepositoryContext> {
   const maxResults = Math.max(1, Math.min(input.max_results ?? 120, 500))
-  const map = await buildAuthorRepositoryMap({
+  const map = input.existing_map ?? await buildAuthorRepositoryMap({
     workspace_root: input.repository_root,
     manifest: input.manifest,
     task_intent: input.intent,

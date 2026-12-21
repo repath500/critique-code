@@ -7,6 +7,7 @@ export const operationByCapability: Record<CheckCapabilityId, CheckOperation> = 
   'scan.dependencies': 'scan',
   'scan.static': 'scan',
   'scan.dataflow': 'scan',
+  'scan.codeql': 'scan',
   'typecheck.native': 'run',
   'lint.native': 'run',
   'lint.shell': 'run',
@@ -22,5 +23,6 @@ export const operationByCapability: Record<CheckCapabilityId, CheckOperation> = 
   'coverage.changed': 'measure',
   'mutation.changed': 'measure',
   'performance.benchmark': 'measure',
+  'proof.property': 'reproduce',
   'docs.check': 'run',
 }

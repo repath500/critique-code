@@ -55,6 +55,59 @@ function validatedOutcome(raw: CheckRequestOutcome): CheckRequestOutcome {
   }
 }
 
+const EMPTY_TEST_RUN_PATTERN = /(?:\b(?:0 tests?|no tests? (?:found|ran|run|executed|matched)|collected 0 items)\b|^#\s*tests\s+0\b)/im
+const SETUP_FAILURE_PATTERN = /\b(?:ECONNREFUSED|ENOTFOUND|MODULE_NOT_FOUND|Cannot find module|fixture missing|setup failed|beforeAll failed|test runner crashed|ERR_MODULE_NOT_FOUND)\b/i
+
+function numericMeta(metadata: Record<string, unknown>, key: string): number | undefined {
+  const value = metadata[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function interpretRepositoryTest(outcome: CheckRequestOutcome): {
+  disposition?: 'supports' | 'refutes'
+  limitation?: string
+} {
+  if (outcome.result.status !== 'completed') {
+    return { limitation: `Test execution ended with status ${outcome.result.status}; timeouts, blocks, or runner errors cannot settle a Hypothesis.` }
+  }
+  const exitCode = outcome.result.exit_code
+  const testResults = outcome.observations.filter((observation) => observation.kind === 'test_result')
+  const summary = outcome.result.output_summary
+
+  if (exitCode === 0) {
+    const reportedEmptySelection = testResults.some((observation) => {
+      const executed = numericMeta(observation.metadata, 'executed')
+      const selected = numericMeta(observation.metadata, 'selected')
+      const passed = numericMeta(observation.metadata, 'passed')
+      const skipped = numericMeta(observation.metadata, 'skipped')
+      if (executed === 0 || selected === 0) return true
+      if (skipped !== undefined && skipped > 0 && passed === 0) return true
+      return observation.metadata.status === 'skipped'
+    })
+    const allSkipped = testResults.length > 0 && testResults.every((observation) => observation.metadata.status === 'skipped')
+    if (reportedEmptySelection || allSkipped || EMPTY_TEST_RUN_PATTERN.test(summary)) {
+      return { limitation: 'Test command exited 0 with zero executed or all-skipped test cases; an empty or skipped selection cannot refute a Hypothesis.' }
+    }
+    return { disposition: 'refutes' }
+  }
+
+  const explicitSetupFailure = testResults.some((observation) =>
+    observation.metadata.setup_error === true
+    || observation.metadata.outcome === 'infra_error'
+    || observation.metadata.outcome === 'setup_error')
+  const hasAssertionFailure = testResults.some((observation) =>
+    observation.severity === 'error' || observation.severity === 'critical'
+      ? observation.metadata.setup_error !== true && observation.metadata.outcome !== 'infra_error' && observation.metadata.outcome !== 'setup_error'
+      : false)
+  if (explicitSetupFailure && !hasAssertionFailure) {
+    return { limitation: 'Test command failed during setup or environment initialization rather than a behavioral assertion; setup failures are inconclusive.' }
+  }
+  if (testResults.length === 0 && SETUP_FAILURE_PATTERN.test(summary)) {
+    return { limitation: 'Test command output indicates a setup, fixture, or module-resolution error rather than a behavioral regression; rerun with a valid environment.' }
+  }
+  return { disposition: 'supports' }
+}
+
 function interpretation(semantics: CheckProofSemantics, defectClass: DefectClass, outcome: CheckRequestOutcome): {
   disposition?: 'supports' | 'refutes'
   limitation?: string
@@ -62,7 +115,7 @@ function interpretation(semantics: CheckProofSemantics, defectClass: DefectClass
   const material = materialObservations(outcome)
   const exitCode = outcome.result.exit_code
   if (semantics === 'context_only') return { limitation: 'Context-only checks cannot settle a Hypothesis.' }
-  if (semantics === 'repository_test') return { disposition: exitCode === 0 ? 'refutes' : 'supports' }
+  if (semantics === 'repository_test') return interpretRepositoryTest(outcome)
   if (semantics === 'reproduction_probe') {
     if (exitCode === 0) return { disposition: 'supports' }
     if (exitCode === 1) return { disposition: 'refutes' }

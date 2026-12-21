@@ -129,13 +129,21 @@ export function localRepairVerificationRecipes(input: {
     })
     recipes.push({
       kind: 'nearby_regression',
-      request: {
-        capability: 'test.focused',
-        operation: 'run',
-        target,
-        purpose: 'Run nearby tests against the patched files.',
-        budget_class: 'focused',
-      },
+      request: available.has('test.project')
+        ? {
+            capability: 'test.project',
+            operation: 'run',
+            target: { paths: [], regions: [], symbols: [], test_ids: [], contract_ids: [] },
+            purpose: 'Run project regression tests to verify unchanged callers and consumers still pass.',
+            budget_class: 'deep',
+          }
+        : {
+            capability: 'test.focused',
+            operation: 'run',
+            target,
+            purpose: 'Run nearby tests against the patched files.',
+            budget_class: 'focused',
+          },
     })
     const testId = safeReproductionCommand(input.finding)
     if (testId) {
@@ -206,6 +214,7 @@ export function composeCritiqueCodeRepairKernel(input: ComposeCritiqueCodeRepair
     workspaces: tracked.provider,
     repair_writes: repairWrites,
     verification: new ControllerOwnedRepairVerificationRunner({
+      concurrency: 4,
       recipes: {
         resolve({ kind, portfolio: plan }) {
           return localRepairVerificationRecipes({

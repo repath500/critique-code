@@ -158,6 +158,14 @@ function digest(bytes: Buffer | string): `sha256:${string}` {
   return `sha256:${createHash('sha256').update(bytes).digest('hex')}`
 }
 
+function lineCount(bytes: Buffer): number {
+  if (bytes.byteLength === 0) return 0
+  let lines = 0
+  for (const byte of bytes) if (byte === 0x0a) lines += 1
+  if (bytes[bytes.byteLength - 1] !== 0x0a) lines += 1
+  return lines
+}
+
 function nested(root: string, candidate: string): boolean {
   const path = relative(root, candidate)
   return path === '' || (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path))
@@ -275,9 +283,17 @@ export class PiCasWriteProjection {
       if (this.#writes >= this.#maxWrites) throw new Error(`Pi ${writeLabel(this.#role)} write budget is exhausted.`)
       const previous = await this.#readExisting(location.target)
       const previousDigest = previous ? digest(previous) : null
-      if (input.expected_absent && previous) throw new Error(`Pi ${writeLabel(this.#role)} write precondition failed: target now exists.`)
+      if (input.expected_absent && previous) {
+        throw new Error(
+          `Pi ${writeLabel(this.#role)} write precondition failed: target now exists`
+          + ` (current ${previousDigest ?? 'absent'}; ${lineCount(previous)} line(s)).`,
+        )
+      }
       if (input.expected_digest && previousDigest !== input.expected_digest) {
-        throw new Error(`Pi ${writeLabel(this.#role)} write precondition failed: target content changed.`)
+        throw new Error(
+          `Pi ${writeLabel(this.#role)} write precondition failed: target content changed`
+          + ` (expected ${input.expected_digest}, current ${previousDigest ?? 'absent'}; ${previous ? lineCount(previous) : 0} line(s)).`,
+        )
       }
 
       if (input.operation === 'delete') {
@@ -317,8 +333,12 @@ export class PiCasWriteProjection {
     this.#assertPathAllowed(input.path)
     const location = await this.#resolveTarget(input.path, false)
     const previous = await this.#readExisting(location.target)
-    if (!previous || digest(previous) !== input.expected_digest) {
-      throw new Error('Pi author patch precondition failed: target content changed.')
+    const currentDigest = previous ? digest(previous) : null
+    if (!previous || currentDigest !== input.expected_digest) {
+      throw new Error(
+        'Pi author patch precondition failed: target content changed'
+        + ` (expected ${input.expected_digest}, current ${currentDigest ?? 'absent'}; ${previous ? lineCount(previous) : 0} line(s)).`,
+      )
     }
     let content: string
     try {

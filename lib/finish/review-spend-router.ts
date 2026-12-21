@@ -113,6 +113,20 @@ function unavailableReason(manifest: CapabilityManifest | undefined, capability:
 
 function staticRoute(route: Omit<CritiqueCodeReviewRoute, 'route_id' | 'routed_at'>): unknown { return route }
 
+/**
+ * Recompute a route's identity after a controller-owned adjustment
+ * (decision-assisted depth or toolcall-plan precheck reorder). The caller
+ * must only pass routes derived from a verified route; this never invents
+ * content, it only re-signs the adjusted static fields.
+ */
+export function resignCritiqueCodeReviewRoute(route: CritiqueCodeReviewRoute): CritiqueCodeReviewRoute {
+  const { route_id: _routeId, routed_at: _routedAt, ...staticFields } = route
+  return critiqueCodeReviewRouteSchema.parse({
+    ...route,
+    route_id: routeId(staticRoute(staticFields)),
+  })
+}
+
 export function verifyCritiqueCodeReviewRoute(raw: CritiqueCodeReviewRoute): CritiqueCodeReviewRoute {
   const route = critiqueCodeReviewRouteSchema.parse(raw)
   const { route_id: _routeId, routed_at: _routedAt, ...staticFields } = route

@@ -1,5 +1,7 @@
-import ts from 'typescript'
+import type TS from 'typescript'
 import { createHash } from 'node:crypto'
+
+import { loadTypeScript } from '../lazy-typescript.ts'
 import type { PiProjectedTool } from '../pi-check-tool.ts'
 
 export type StructuredEditFile = {
@@ -23,15 +25,17 @@ export type StructuredEditPreview = {
 }
 
 function digest(content: string): `sha256:${string}` { return `sha256:${createHash('sha256').update(content).digest('hex')}` }
-function parse(path: string, content: string): ts.SourceFile {
+function parse(path: string, content: string): TS.SourceFile {
+  const ts = loadTypeScript()
   const lower = path.toLowerCase()
   const kind = lower.endsWith('.tsx') ? ts.ScriptKind.TSX : lower.endsWith('.jsx') ? ts.ScriptKind.JSX : ts.ScriptKind.TS
   return ts.createSourceFile(path, content, ts.ScriptTarget.Latest, true, kind)
 }
 function tokenReplacements(path: string, content: string, oldName: string, newName: string): { content: string; count: number; valid: boolean } {
+  const ts = loadTypeScript()
   const source = parse(path, content)
   const spans: Array<{ start: number; end: number }> = []
-  const visit = (node: ts.Node) => {
+  const visit = (node: TS.Node) => {
     if (ts.isIdentifier(node) && node.text === oldName) spans.push({ start: node.getStart(source), end: node.getEnd() })
     ts.forEachChild(node, visit)
   }
@@ -39,14 +43,15 @@ function tokenReplacements(path: string, content: string, oldName: string, newNa
   let next = content
   for (const span of spans.sort((left, right) => right.start - left.start)) next = `${next.slice(0, span.start)}${newName}${next.slice(span.end)}`
   const reparsed = parse(path, next)
-  const diagnostics = [...((reparsed as ts.SourceFile & { parseDiagnostics?: readonly ts.Diagnostic[] }).parseDiagnostics ?? [])]
+  const diagnostics = [...((reparsed as TS.SourceFile & { parseDiagnostics?: readonly TS.Diagnostic[] }).parseDiagnostics ?? [])]
   return { content: next, count: spans.length, valid: diagnostics.length === 0 }
 }
 
 function declarationCount(path: string, content: string, oldName: string): number {
+  const ts = loadTypeScript()
   const source = parse(path, content)
   let count = 0
-  const visit = (node: ts.Node) => {
+  const visit = (node: TS.Node) => {
     if (ts.isIdentifier(node) && node.text === oldName) {
       const parent = node.parent
       if (ts.isVariableDeclaration(parent) || ts.isParameter(parent)
@@ -102,9 +107,10 @@ export function previewTypeScriptExpressionReplacement(input: {
   expression: string
   replacement: string
 }): StructuredEditPreview {
+  const ts = loadTypeScript()
   const source = parse(input.file.path, input.file.content)
   const matches: Array<{ start: number; end: number }> = []
-  const visit = (node: ts.Node) => {
+  const visit = (node: TS.Node) => {
     if (input.file.content.slice(node.getStart(source), node.getEnd()) === input.expression) {
       matches.push({ start: node.getStart(source), end: node.getEnd() })
     }
@@ -120,7 +126,7 @@ export function previewTypeScriptExpressionReplacement(input: {
   const match = matches[0]!
   const content = `${input.file.content.slice(0, match.start)}${input.replacement}${input.file.content.slice(match.end)}`
   const reparsed = parse(input.file.path, content)
-  if (((reparsed as ts.SourceFile & { parseDiagnostics?: readonly ts.Diagnostic[] }).parseDiagnostics ?? []).length > 0) throw new Error(`Expression replacement would produce a syntax error in ${input.file.path}.`)
+  if (((reparsed as TS.SourceFile & { parseDiagnostics?: readonly TS.Diagnostic[] }).parseDiagnostics ?? []).length > 0) throw new Error(`Expression replacement would produce a syntax error in ${input.file.path}.`)
   return {
     edit_id: `sed_${createHash('sha256').update(JSON.stringify([input.file.path, input.expression, input.replacement])).digest('hex').slice(0, 24)}`,
     operation: 'replace_expression', changed_paths: [input.file.path], occurrences: 1,
@@ -128,9 +134,10 @@ export function previewTypeScriptExpressionReplacement(input: {
   }
 }
 
-function findContainer(source: ts.SourceFile, containerName: string): ts.Node[] {
-  const matches: ts.Node[] = []
-  const visit = (node: ts.Node) => {
+function findContainer(source: TS.SourceFile, containerName: string): TS.Node[] {
+  const ts = loadTypeScript()
+  const matches: TS.Node[] = []
+  const visit = (node: TS.Node) => {
     if ((ts.isClassDeclaration(node) || ts.isInterfaceDeclaration(node))
       && node.name?.text === containerName) matches.push(node)
     if (ts.isVariableDeclaration(node)
@@ -167,6 +174,7 @@ export function previewTypeScriptInsertMember(input: {
       limitations: [`Unsupported language for ${input.file.path}; use CAS fallback.`],
     }
   }
+  const ts = loadTypeScript()
   const source = parse(input.file.path, input.file.content)
   const containers = findContainer(source, input.container_name)
   if (containers.length === 0) {
@@ -187,7 +195,7 @@ export function previewTypeScriptInsertMember(input: {
   const insertion = `\n${memberLines.join('\n')}\n${closingIndent}`
   const content = `${input.file.content.slice(0, close)}${insertion}${input.file.content.slice(close)}`
   const reparsed = parse(input.file.path, content)
-  const diagnostics = [...((reparsed as ts.SourceFile & { parseDiagnostics?: readonly ts.Diagnostic[] }).parseDiagnostics ?? [])]
+  const diagnostics = [...((reparsed as TS.SourceFile & { parseDiagnostics?: readonly TS.Diagnostic[] }).parseDiagnostics ?? [])]
   if (diagnostics.length > 0) throw new Error(`Structured member insertion would produce a syntax error in ${input.file.path}.`)
   return {
     edit_id: `sed_${createHash('sha256').update(JSON.stringify([input.file.path, input.container_name, input.member, digest(content)])).digest('hex').slice(0, 24)}`,

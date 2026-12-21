@@ -26,6 +26,7 @@ export const checkCapabilityIdSchema = z.enum([
   'scan.dependencies',
   'scan.static',
   'scan.dataflow',
+  'scan.codeql',
   'typecheck.native',
   'lint.native',
   'lint.shell',
@@ -41,6 +42,7 @@ export const checkCapabilityIdSchema = z.enum([
   'coverage.changed',
   'mutation.changed',
   'performance.benchmark',
+  'proof.property',
   'docs.check',
 ])
 

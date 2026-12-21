@@ -271,6 +271,94 @@ export class RepositoryCheckRuntime implements CheckResolver {
     }
     return selected.runtime.resolve(request, { ...context, project_cwd: selected.root })
   }
+
+  /**
+   * Multi-project fan-out. Instead of rejecting a request whose targets span
+   * several projects (or that names no target while several projects expose
+   * the capability), split it into one deterministic per-project sub-request
+   * and resolve each against its owning project. Per-project failures are
+   * reported, never thrown, so callers can run what resolves and disclose the
+   * rest. A request owned by one project yields exactly the plan `resolve()`
+   * would have produced, with the original request identity.
+   */
+  resolveAcrossProjects(input: unknown, context: CheckResolutionContext): RepositoryCheckFanOut {
+    const request = checkRequestSchema.parse(input)
+    const capable = this.#projects.filter((project) => project.runtime.capabilities().includes(request.capability))
+    const ownerOf = (path: string) => this.#projects.find((project) => ownsPath(project.root, path))
+    const target = request.target
+    const unowned = new Set<string>()
+    const groups = new Map<RepositoryCheckProject, { paths: string[]; regions: typeof target.regions; test_ids: string[] }>()
+    const group = (project: RepositoryCheckProject) => {
+      const existing = groups.get(project)
+      if (existing) return existing
+      const created = { paths: [] as string[], regions: [] as typeof target.regions, test_ids: [] as string[] }
+      groups.set(project, created)
+      return created
+    }
+    for (const path of target.paths) {
+      const owner = ownerOf(path)
+      if (owner) group(owner).paths.push(path)
+      else unowned.add(path)
+    }
+    for (const region of target.regions) {
+      const owner = ownerOf(region.path)
+      if (owner) group(owner).regions.push(region)
+      else unowned.add(region.path)
+    }
+    if (groups.size === 0 && unowned.size === 0) for (const project of capable) group(project)
+    // Path-shaped test IDs follow their owning project; opaque IDs go to every
+    // participating project because ownership cannot be inferred from them.
+    const opaqueTests: string[] = []
+    for (const testId of target.test_ids) {
+      const owner = testId.includes('/') ? ownerOf(testId) : undefined
+      if (owner && groups.has(owner)) groups.get(owner)!.test_ids.push(testId)
+      else opaqueTests.push(testId)
+    }
+    const ordered = [...groups.entries()].sort(([left], [right]) => left.root.localeCompare(right.root))
+    const single = ordered.length === 1
+    const plans: RepositoryCheckProjectPlan[] = ordered.map(([project, selection]) => {
+      const subRequest = checkRequestSchema.parse({
+        ...request,
+        request_id: single ? request.request_id : `chkreq_${createHash('sha256')
+          .update(canonicalCritiqueJson({ parent: request.request_id, project: project.project_id }))
+          .digest('hex').slice(0, 24)}`,
+        target: {
+          ...target,
+          paths: [...new Set(selection.paths)].sort(),
+          regions: selection.regions,
+          test_ids: [...new Set([...selection.test_ids, ...opaqueTests])],
+        },
+      })
+      if (!project.runtime.capabilities().includes(request.capability)) {
+        return { project_id: project.project_id, root: project.root, request: subRequest,
+          error: `Check capability ${request.capability} is unavailable in owning project ${project.project_id}.` }
+      }
+      try {
+        const resolved = project.runtime.resolve(subRequest, { ...context, project_cwd: project.root })
+        return { project_id: project.project_id, root: project.root, request: subRequest, resolved }
+      } catch (error) {
+        return { project_id: project.project_id, root: project.root, request: subRequest,
+          error: error instanceof Error ? error.message : String(error) }
+      }
+    })
+    return { request, plans, unowned_paths: [...unowned].sort() }
+  }
+}
+
+export type RepositoryCheckProjectPlan = {
+  project_id: string
+  root: string
+  /** The per-project sub-request (original identity when only one project participates). */
+  request: CheckRequest
+  resolved?: ResolvedCheck
+  error?: string
+}
+
+export type RepositoryCheckFanOut = {
+  request: CheckRequest
+  plans: RepositoryCheckProjectPlan[]
+  /** Target paths no repository project owns; they are not checked. */
+  unowned_paths: string[]
 }
 
 /**

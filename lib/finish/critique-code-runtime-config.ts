@@ -1,5 +1,5 @@
 import { approvalSettings, resolveApprovalPolicy } from './critique-code-approval-policy.ts'
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 
@@ -45,6 +45,16 @@ export type CritiqueCodeCustomOpenAi = {
   base_url: string
 }
 
+/** Local / enterprise OpenAI-compatible presets configurable from /settings. */
+export const CRITIQUE_CODE_PROVIDER_PRESET_IDS = ['ollama', 'lmstudio', 'azure-openai'] as const
+export type CritiqueCodeProviderPresetId = (typeof CRITIQUE_CODE_PROVIDER_PRESET_IDS)[number]
+
+export type CritiqueCodeProviderPresetSetting = {
+  id: CritiqueCodeProviderPresetId
+  base_url?: string
+  models?: string[]
+}
+
 export const CRITIQUE_CODE_AGENT_MODES = ['agent', 'plan', 'ask', 'debug'] as const
 export type CritiqueCodeAgentMode = (typeof CRITIQUE_CODE_AGENT_MODES)[number]
 
@@ -61,6 +71,7 @@ export type CritiqueCodeRuntimeSettings = {
   autonomy?: CritiqueCodeAutonomy
   custom_openai?: CritiqueCodeCustomOpenAi
   custom_models?: SpecialistModelIdentity[]
+  provider_presets?: CritiqueCodeProviderPresetSetting[]
 }
 
 export type CritiqueCodeStoredAuth = Record<string, { type: 'api_key'; key: string }>
@@ -204,6 +215,26 @@ function parseSettings(value: unknown): CritiqueCodeRuntimeSettings | undefined 
       return parsed.success ? [parsed.data] : []
     })
     : undefined
+  const presetById = new Map<CritiqueCodeProviderPresetId, CritiqueCodeProviderPresetSetting>()
+  if (Array.isArray(value.provider_presets)) {
+    for (const item of value.provider_presets) {
+      if (!isRecord(item) || typeof item.id !== 'string') continue
+      const id = CRITIQUE_CODE_PROVIDER_PRESET_IDS.find((preset) => preset === item.id)
+      if (!id) continue
+      const baseUrl = typeof item.base_url === 'string' && item.base_url.trim() ? item.base_url.trim() : undefined
+      const models = Array.isArray(item.models)
+        ? item.models
+          .filter((model): model is string => typeof model === 'string' && model.trim().length > 0)
+          .map((model) => model.trim())
+        : undefined
+      presetById.set(id, {
+        id,
+        ...(baseUrl ? { base_url: baseUrl } : {}),
+        ...(models && models.length > 0 ? { models: [...new Set(models)] } : {}),
+      })
+    }
+  }
+  const providerPresets = [...presetById.values()]
   return {
     schema_version: CRITIQUE_CODE_SETTINGS_SCHEMA,
     route,
@@ -214,6 +245,7 @@ function parseSettings(value: unknown): CritiqueCodeRuntimeSettings | undefined 
       ? { agent_mode: value.agent_mode as CritiqueCodeAgentMode } : {}),
     ...(custom && custom.id && custom.base_url ? { custom_openai: custom } : {}),
     ...(customModels && customModels.length > 0 ? { custom_models: customModels } : {}),
+    ...(providerPresets.length > 0 ? { provider_presets: providerPresets } : {}),
   }
 }
 
@@ -342,6 +374,22 @@ async function ensureHome(home: string): Promise<void> {
   await mkdir(home, { recursive: true, mode: 0o700 })
 }
 
+/**
+ * Credentials and settings are replaced atomically: a crash or a full disk
+ * mid-write leaves the previous file intact instead of a truncated one.
+ */
+async function writePrivateJson(path: string, value: unknown): Promise<void> {
+  const temporary = `${path}.${process.pid}.${Date.now().toString(36)}.tmp`
+  try {
+    await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, flag: 'wx' })
+    await chmod(temporary, 0o600)
+    await rename(temporary, path)
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined)
+    throw error
+  }
+}
+
 export async function saveCritiqueCodeRuntimeSettings(input: {
   home: string
   settings: CritiqueCodeRuntimeSettings
@@ -350,8 +398,7 @@ export async function saveCritiqueCodeRuntimeSettings(input: {
   if (!settings) throw new Error('CritiqueCode settings are invalid.')
   await ensureHome(input.home)
   const path = critiqueCodeSettingsPath(input.home)
-  await writeFile(path, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600 })
-  await chmod(path, 0o600)
+  await writePrivateJson(path, settings)
 }
 
 export async function saveCritiqueCodeCredential(input: {
@@ -367,8 +414,7 @@ export async function saveCritiqueCodeCredential(input: {
   const next: CritiqueCodeStoredAuth = { ...existing }
   next[AUTH_PROVIDER_ID[input.kind]] = { type: 'api_key', key }
   const path = critiqueCodeAuthPath(input.home)
-  await writeFile(path, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
-  await chmod(path, 0o600)
+  await writePrivateJson(path, next)
   return next
 }
 
@@ -384,8 +430,7 @@ export async function removeCritiqueCodeCredential(input: {
   const next: CritiqueCodeStoredAuth = { ...existing }
   delete next[AUTH_PROVIDER_ID[input.kind]]
   const path = critiqueCodeAuthPath(input.home)
-  await writeFile(path, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
-  await chmod(path, 0o600)
+  await writePrivateJson(path, next)
   if (storedKey && input.env) {
     for (const name of CRITIQUE_CODE_CREDENTIAL_ENV[input.kind]) {
       if (input.env[name]?.trim() === storedKey) delete input.env[name]

@@ -28,6 +28,12 @@ const browserProbeRecipeSchema = z.object({
   runtime_executable_path: checkRelativePathSchema,
   capture_trace: z.boolean().default(true),
   capture_screenshot: z.boolean().default(true),
+  /** Optional app start command (argv string) for cloud probes; loopback only. */
+  start_command: boundedText(512).optional(),
+  /** Port the started app listens on (loopback/hosted port in cloud). */
+  port: z.number().int().min(1024).max(65535).optional(),
+  /** Changed routes to probe, API path prefixes such as `/checkout`. */
+  routes: z.array(z.string().regex(/^\/(?!\/)[^\r\n\0]{0,512}$/)).max(20).default([]),
 }).strict()
 
 const coverageRecipeSchema = z.object({
@@ -44,6 +50,21 @@ const mutationRecipeSchema = z.object({
   ...commonShape,
   capability: z.literal('mutation.changed'),
   implementation: z.enum(['javascript-stryker', 'python-mutmut']),
+  /** Bound mutation cost; defaults apply in the cloud runner. */
+  max_mutants: z.number().int().min(1).max(500).optional(),
+  mutant_timeout_ms: z.number().int().min(100).max(120_000).optional(),
+}).strict()
+
+const propertyRecipeSchema = z.object({
+  ...commonShape,
+  capability: z.literal('proof.property'),
+  implementation: z.enum(['javascript-fast-check', 'python-hypothesis']),
+  /** Runnable property test file (fast-check + node:test, or Hypothesis + pytest). */
+  property_file: checkRelativePathSchema,
+  /** Optional exported property name the runner should target. */
+  property_name: boundedText(256).optional(),
+  seed: z.number().int().nonnegative().max(2_147_483_647).optional(),
+  num_runs: z.number().int().min(1).max(10_000).optional(),
 }).strict()
 
 const performanceRecipeSchema = z.object({
@@ -62,6 +83,7 @@ export const dynamicProofRecipeSchema = z.discriminatedUnion('capability', [
   coverageRecipeSchema,
   mutationRecipeSchema,
   performanceRecipeSchema,
+  propertyRecipeSchema,
 ]).superRefine((value, context) => {
   if (new Set(value.target_paths).size !== value.target_paths.length
     || JSON.stringify([...value.target_paths].sort()) !== JSON.stringify(value.target_paths)) {
@@ -87,6 +109,18 @@ export const dynamicProofRecipeSchema = z.discriminatedUnion('capability', [
     && value.runtime_dependency.dependency_id === value.recipe_dependency.dependency_id) {
     context.addIssue({ code: z.ZodIssueCode.custom, path: ['runtime_dependency'], message: 'Coverage runtime and recipe dependencies must be distinct.' })
   }
+  if (value.capability === 'proof.property') {
+    const owns = (path: string) => value.project_root === '.' || path === value.project_root || path.startsWith(`${value.project_root}/`)
+    if (!owns(value.property_file)) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ['property_file'], message: 'Property test file must belong to the declared project root.' })
+    }
+    if (value.implementation === 'python-hypothesis' && !value.property_file.endsWith('.py')) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ['property_file'], message: 'Hypothesis property files must be Python (.py).' })
+    }
+    if (value.implementation === 'javascript-fast-check' && !/\.(?:c|m)?[jt]sx?$/.test(value.property_file)) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ['property_file'], message: 'fast-check property files must be JavaScript or TypeScript.' })
+    }
+  }
   if (value.capability === 'coverage.changed' && value.implementation === 'javascript-c8'
     && value.target_paths.some((path) => !/\.(?:c|m)?js$/.test(path))) {
     context.addIssue({
@@ -101,3 +135,4 @@ export type BrowserProbeRecipe = Extract<DynamicProofRecipe, { capability: 'brow
 export type CoverageRecipe = Extract<DynamicProofRecipe, { capability: 'coverage.changed' }>
 export type MutationRecipe = Extract<DynamicProofRecipe, { capability: 'mutation.changed' }>
 export type PerformanceRecipe = Extract<DynamicProofRecipe, { capability: 'performance.benchmark' }>
+export type PropertyRecipe = Extract<DynamicProofRecipe, { capability: 'proof.property' }>

@@ -10,6 +10,7 @@ import {
   type CritiqueCodeFinding,
 } from '@critique/protocol'
 import { isAuthorCycleState, type AuthorCycleState } from './author-engine/cycle-budget.ts'
+import { clipUtf8 } from './author-engine/text-bounds.ts'
 
 import type { CritiqueCodeCredentialHint } from './critique-code-runtime-config.ts'
 
@@ -46,11 +47,40 @@ export type CostEntry = {
   model: string
   input_tokens: number
   output_tokens: number
+  reasoning_tokens?: number
+  cache_read_tokens?: number
+  cache_write_tokens?: number
   cost_usd?: number
+  cost_status?: 'billed' | 'estimated' | 'free' | 'subscription' | 'unknown'
   call_id?: `picall_${string}`
   provider_generation_id?: string
   accounting?: 'reconciled' | 'unreconciled'
   phase?: string
+  role?: string
+  parent_session_id?: string
+}
+
+export type CostRollupBucket = {
+  calls: number
+  input_tokens: number
+  output_tokens: number
+  reasoning_tokens: number
+  cache_read_tokens: number
+  cache_write_tokens: number
+  confirmed_cost_usd: number
+  estimated_cost_usd: number
+  unpriced_calls: number
+  unreconciled_calls: number
+}
+
+/** Persistent totals for entries evicted beyond the bounded `costs` display window. */
+export type CostRollup = CostRollupBucket & {
+  evicted_calls: number
+  accounting_gaps: number
+  by_model: Record<string, CostRollupBucket>
+  by_role: Record<string, CostRollupBucket>
+  archived_call_ids?: string[]
+  archived_provider_keys?: string[]
 }
 
 export type SessionLayout = 'full' | 'compact'
@@ -118,9 +148,89 @@ export type SessionOpsState = {
   aliases: Record<string, string>
   review_paths: string[]
   costs: CostEntry[]
+  cost_totals?: CostRollup
   last_command?: string
   layout: SessionLayout
   color: boolean
+}
+
+const MAX_RETAINED_COST_ROWS = 200
+const MAX_ARCHIVED_COST_IDS = 4_000
+
+const emptyCostBucket = (): CostRollupBucket => ({
+  calls: 0,
+  input_tokens: 0,
+  output_tokens: 0,
+  reasoning_tokens: 0,
+  cache_read_tokens: 0,
+  cache_write_tokens: 0,
+  confirmed_cost_usd: 0,
+  estimated_cost_usd: 0,
+  unpriced_calls: 0,
+  unreconciled_calls: 0,
+})
+
+const emptyCostRollup = (): CostRollup => ({
+  ...emptyCostBucket(),
+  evicted_calls: 0,
+  accounting_gaps: 0,
+  by_model: {},
+  by_role: {},
+  archived_call_ids: [],
+  archived_provider_keys: [],
+})
+
+function roundCostUsd(value: number): number {
+  return Number(value.toFixed(12))
+}
+
+function roleKeyForCostEntry(entry: CostEntry): string {
+  if (entry.role?.trim()) return entry.role.trim()
+  if (entry.phase?.startsWith('worker:')) return 'worker'
+  if (entry.phase === 'cache_warm' || entry.phase === 'compaction') return entry.phase
+  return entry.source
+}
+
+function hasKnownCostEntry(entry: CostEntry): boolean {
+  return typeof entry.cost_usd === 'number' && Number.isFinite(entry.cost_usd) && entry.cost_usd >= 0
+}
+
+function applyCostEntryToBucket(bucket: CostRollupBucket, entry: CostEntry): void {
+  bucket.calls += 1
+  bucket.input_tokens += entry.input_tokens
+  bucket.output_tokens += entry.output_tokens
+  bucket.reasoning_tokens += entry.reasoning_tokens ?? 0
+  bucket.cache_read_tokens += entry.cache_read_tokens ?? 0
+  bucket.cache_write_tokens += entry.cache_write_tokens ?? 0
+  const status = entry.cost_status ?? (hasKnownCostEntry(entry) ? 'billed' : 'unknown')
+  if (hasKnownCostEntry(entry) && status !== 'unknown') {
+    if (status === 'estimated') {
+      bucket.estimated_cost_usd = roundCostUsd(bucket.estimated_cost_usd + (entry.cost_usd ?? 0))
+    } else {
+      bucket.confirmed_cost_usd = roundCostUsd(bucket.confirmed_cost_usd + (entry.cost_usd ?? 0))
+    }
+  } else if (status === 'unknown') {
+    bucket.unpriced_calls += 1
+  }
+  if (entry.accounting !== 'reconciled' || !entry.provider_generation_id) {
+    bucket.unreconciled_calls += 1
+  }
+}
+
+function cloneBucket(bucket?: CostRollupBucket): CostRollupBucket {
+  if (!bucket) return emptyCostBucket()
+  return {
+    calls: bucket.calls || 0,
+    input_tokens: bucket.input_tokens || 0,
+    output_tokens: bucket.output_tokens || 0,
+    reasoning_tokens: bucket.reasoning_tokens || 0,
+    cache_read_tokens: bucket.cache_read_tokens || 0,
+    cache_write_tokens: bucket.cache_write_tokens || 0,
+    confirmed_cost_usd: bucket.confirmed_cost_usd || 0,
+    estimated_cost_usd: bucket.estimated_cost_usd || 0,
+    unpriced_calls: bucket.unpriced_calls || 0,
+    unreconciled_calls: bucket.unreconciled_calls || 0,
+  }
 }
 
 const emptyState = (): SessionOpsState => ({
@@ -387,20 +497,77 @@ export class FileSessionOpsStore {
     // the durable ledger idempotent by call identity so a retry cannot charge
     // or report the same generation twice. Legacy rows without call_id remain
     // append-only because they have no safe identity key.
-    if (entry.call_id) {
-      this.#state.costs = this.#state.costs.filter((row) => row.call_id !== entry.call_id)
+    const providerKey = entry.provider_generation_id ? `${entry.model}\0${entry.provider_generation_id}` : undefined
+    const rollup = this.#state.cost_totals
+    if (rollup) {
+      if (entry.call_id && rollup.archived_call_ids?.includes(entry.call_id)) return
+      if (providerKey && rollup.archived_provider_keys?.includes(providerKey)) return
     }
-    if (entry.provider_generation_id) {
-      // Provider generation IDs are the durable identity when a transport
-      // emits multiple local call/message rows for one billable response.
-      // Scope the key by model so two providers cannot accidentally collide
-      // on a short upstream ID.
-      this.#state.costs = this.#state.costs.filter((row) => !row.provider_generation_id
-        || row.provider_generation_id !== entry.provider_generation_id
-        || row.model !== entry.model)
+    const matching: CostEntry[] = []
+    this.#state.costs = this.#state.costs.filter((row) => {
+      const sameCall = Boolean(entry.call_id && row.call_id === entry.call_id)
+      const sameProvider = Boolean(
+        entry.provider_generation_id
+        && row.provider_generation_id === entry.provider_generation_id
+        && row.model === entry.model,
+      )
+      if (sameCall || sameProvider) {
+        matching.push(row)
+        return false
+      }
+      return true
+    })
+    let merged = structuredClone(entry)
+    for (const previous of matching) {
+      // Preserve previously captured cache tokens / cost when a late receipt
+      // only supplies the authoritative provider_generation_id.
+      if (previous.accounting === 'reconciled' && merged.accounting !== 'reconciled') {
+        merged = structuredClone(previous)
+        continue
+      }
+      merged = {
+        ...previous,
+        ...merged,
+        ...(merged.reasoning_tokens === undefined && previous.reasoning_tokens !== undefined ? { reasoning_tokens: previous.reasoning_tokens } : {}),
+        ...(merged.cache_read_tokens === undefined && previous.cache_read_tokens !== undefined ? { cache_read_tokens: previous.cache_read_tokens } : {}),
+        ...(merged.cache_write_tokens === undefined && previous.cache_write_tokens !== undefined ? { cache_write_tokens: previous.cache_write_tokens } : {}),
+        ...(merged.cost_usd === undefined && previous.cost_usd !== undefined ? { cost_usd: previous.cost_usd, ...(previous.cost_status ? { cost_status: previous.cost_status } : {}) } : {}),
+      }
     }
-    this.#state.costs.push(structuredClone(entry))
-    this.#state.costs = this.#state.costs.slice(-200)
+    this.#state.costs.push(merged)
+    if (this.#state.costs.length > MAX_RETAINED_COST_ROWS) {
+      const evicted = this.#state.costs.splice(0, this.#state.costs.length - MAX_RETAINED_COST_ROWS)
+      const totals = this.#state.cost_totals ?? emptyCostRollup()
+      totals.by_model ??= {}
+      totals.by_role ??= {}
+      totals.archived_call_ids ??= []
+      totals.archived_provider_keys ??= []
+      for (const old of evicted) {
+        totals.evicted_calls += 1
+        applyCostEntryToBucket(totals, old)
+        applyCostEntryToBucket(totals.by_model[old.model] ??= emptyCostBucket(), old)
+        const role = roleKeyForCostEntry(old)
+        applyCostEntryToBucket(totals.by_role[role] ??= emptyCostBucket(), old)
+        if (old.call_id && !totals.archived_call_ids.includes(old.call_id)) {
+          if (totals.archived_call_ids.length >= MAX_ARCHIVED_COST_IDS) {
+            totals.archived_call_ids.shift()
+            totals.accounting_gaps += 1
+          }
+          totals.archived_call_ids.push(old.call_id)
+        }
+        if (old.provider_generation_id) {
+          const oldProviderKey = `${old.model}\0${old.provider_generation_id}`
+          if (!totals.archived_provider_keys.includes(oldProviderKey)) {
+            if (totals.archived_provider_keys.length >= MAX_ARCHIVED_COST_IDS) {
+              totals.archived_provider_keys.shift()
+              totals.accounting_gaps += 1
+            }
+            totals.archived_provider_keys.push(oldProviderKey)
+          }
+        }
+      }
+      this.#state.cost_totals = totals
+    }
     await this.save()
   }
 
@@ -467,19 +634,30 @@ export function formatSessionExport(input: {
   ].filter((line) => line !== undefined).join('\n')
 }
 
+const STEERING_CORRECTION_PATTERN = /\b(?:actually|instead|don'?t|do not|must not|must|never|preserve|compatible|compatibility|without breaking|correction|constraint|important|stop editing|revert|keep existing)\b/i
+
 export function compactWithheld(withheld: string, keep = 2): { text: string; dropped: number } {
   const turns = withheld.split('\n').map((line) => line.trim()).filter(Boolean)
   if (turns.length <= keep) return { text: withheld, dropped: 0 }
   const continuation = /^(?:continue(?: from the controller context and finish the implementation)?|keep going|go on|continue the active goal\..*)[.!]?$/i
   const substantive = [...new Set(turns.filter((line) => !continuation.test(line) && !/^\[compacted /.test(line)))]
-  // Preserve early instructions as well as recent steering. The engineering
-  // notebook carries discoveries; this buffer is only user prompt context.
+  // Preserve early instructions, mid-session user constraints/corrections, and
+  // recent steering. The engineering notebook carries discoveries; this buffer
+  // is user prompt context.
   const limit = Math.max(keep, 12)
-  const kept = substantive.length > limit
-    ? [...substantive.slice(0, 4), ...substantive.slice(-(limit - 4))]
-    : substantive
+  let kept: string[]
+  if (substantive.length > limit) {
+    const headCount = 4
+    const head = substantive.slice(0, headCount)
+    const middle = substantive.slice(headCount, -(limit - headCount))
+    const tail = substantive.slice(-(limit - headCount))
+    const preservedMiddle = middle.filter((line) => STEERING_CORRECTION_PATTERN.test(line)).slice(-6)
+    kept = [...head, ...preservedMiddle, ...tail]
+  } else {
+    kept = substantive
+  }
   const lineBudget = Math.min(2000, Math.floor(22_000 / Math.max(1, kept.length)))
-  const bounded = kept.map((line) => line.slice(0, lineBudget))
+  const bounded = kept.map((line) => clipUtf8(line, lineBudget))
   const dropped = turns.length - bounded.length
   return {
     text: `[compacted ${dropped} repeated or older prompt lines; retained user context]\n${bounded.join('\n')}\n`,
@@ -487,19 +665,107 @@ export function compactWithheld(withheld: string, keep = 2): { text: string; dro
   }
 }
 
-export function formatCostLedger(entries: readonly CostEntry[]): string {
-  if (entries.length === 0) return 'No token spend recorded this session.\n'
-  const byModel = new Map<string, { input: number; output: number; n: number }>()
-  for (const entry of entries) {
-    const current = byModel.get(entry.model) ?? { input: 0, output: 0, n: 0 }
-    current.input += entry.input_tokens
-    current.output += entry.output_tokens
-    current.n += 1
-    byModel.set(entry.model, current)
+export type CostLedgerSummary = CostRollupBucket & {
+  evicted_calls: number
+  retained_calls: number
+  accounting_gaps: number
+  by_model: Record<string, CostRollupBucket>
+  by_role: Record<string, CostRollupBucket>
+  partial: boolean
+}
+
+export function summarizeCostLedger(entries: readonly CostEntry[], totals?: CostRollup): CostLedgerSummary {
+  const summary = cloneBucket(totals)
+  const byModel: Record<string, CostRollupBucket> = {}
+  const byRole: Record<string, CostRollupBucket> = {}
+  if (totals) {
+    for (const [model, bucket] of Object.entries(totals.by_model ?? {})) {
+      byModel[model] = cloneBucket(bucket)
+    }
+    for (const [role, bucket] of Object.entries(totals.by_role ?? {})) {
+      byRole[role] = cloneBucket(bucket)
+    }
   }
-  const lines = ['Token spend this session (runtime-reported; missing values stay 0):']
-  for (const [model, row] of byModel) {
-    lines.push(`- ${model}: ${row.input} in / ${row.output} out across ${row.n} turns`)
+  for (const entry of entries) {
+    applyCostEntryToBucket(summary, entry)
+    applyCostEntryToBucket(byModel[entry.model] ??= emptyCostBucket(), entry)
+    const role = roleKeyForCostEntry(entry)
+    applyCostEntryToBucket(byRole[role] ??= emptyCostBucket(), entry)
+  }
+  const evicted = totals?.evicted_calls ?? 0
+  const gaps = totals?.accounting_gaps ?? 0
+  return {
+    ...summary,
+    evicted_calls: evicted,
+    retained_calls: entries.length,
+    accounting_gaps: gaps,
+    by_model: byModel,
+    by_role: byRole,
+    partial: summary.unpriced_calls > 0 || summary.unreconciled_calls > 0 || gaps > 0,
+  }
+}
+
+export function formatCostLedger(
+  entries: readonly CostEntry[],
+  totals?: CostRollup,
+  options?: {
+    reserved_usd?: number
+    remaining_usd?: number
+    max_cost_usd?: number
+    elapsed_ms?: number
+  },
+): string {
+  const summary = summarizeCostLedger(entries, totals)
+  if (summary.calls === 0) return 'No token spend recorded this session.\n'
+  const headline: string[] = []
+  if (summary.confirmed_cost_usd > 0 || (summary.unpriced_calls === 0 && summary.estimated_cost_usd === 0)) {
+    headline.push(`$${summary.confirmed_cost_usd.toFixed(4)} confirmed`)
+  } else {
+    headline.push('confirmed cost unavailable')
+  }
+  if (summary.estimated_cost_usd > 0) headline.push(`$${summary.estimated_cost_usd.toFixed(4)} estimated`)
+  if (summary.unpriced_calls > 0) headline.push(`${summary.unpriced_calls} unpriced ${summary.unpriced_calls === 1 ? 'call' : 'calls'}`)
+  if (summary.unreconciled_calls > 0) headline.push(`${summary.unreconciled_calls} unreconciled`)
+  if ((options?.reserved_usd ?? 0) > 0) headline.push(`$${options!.reserved_usd!.toFixed(4)} reserved`)
+  if (options?.remaining_usd !== undefined) headline.push(`$${options.remaining_usd.toFixed(4)} remaining`)
+  if (options?.elapsed_ms !== undefined && options.elapsed_ms >= 0) {
+    headline.push(`${(options.elapsed_ms / 1000).toFixed(1)}s elapsed`)
+  }
+  const lines = [
+    `Spend this session — ${headline.join(' · ')}`,
+    `Tokens: ${summary.input_tokens} in / ${summary.output_tokens} out`
+      + (summary.reasoning_tokens > 0 ? ` / ${summary.reasoning_tokens} reasoning` : '')
+      + (summary.cache_read_tokens > 0 || summary.cache_write_tokens > 0
+        ? ` · cache ${summary.cache_read_tokens} read / ${summary.cache_write_tokens} write`
+        : '')
+      + ` across ${summary.calls} ${summary.calls === 1 ? 'call' : 'calls'}`
+      + (summary.evicted_calls > 0 ? ` (${summary.evicted_calls} older calls rolled up)` : ''),
+  ]
+  const roleEntries = Object.entries(summary.by_role).sort((left, right) => left[0].localeCompare(right[0]))
+  if (roleEntries.length > 0) {
+    lines.push('By role:')
+    for (const [role, row] of roleEntries) {
+      const price = row.confirmed_cost_usd > 0
+        ? `$${row.confirmed_cost_usd.toFixed(4)}`
+        : (row.unpriced_calls > 0 ? 'unpriced' : '$0.0000')
+      const cache = row.cache_read_tokens > 0 || row.cache_write_tokens > 0
+        ? ` · cache ${row.cache_read_tokens}r/${row.cache_write_tokens}w`
+        : ''
+      lines.push(`- ${role}: ${row.input_tokens} in / ${row.output_tokens} out${cache} · ${price} across ${row.calls} ${row.calls === 1 ? 'call' : 'calls'}`)
+    }
+  }
+  lines.push('By model:')
+  for (const [model, row] of Object.entries(summary.by_model).sort((left, right) => left[0].localeCompare(right[0]))) {
+    const price = row.confirmed_cost_usd > 0
+      ? `$${row.confirmed_cost_usd.toFixed(4)}`
+      : (row.unpriced_calls > 0 ? `${row.unpriced_calls} unpriced` : '$0.0000')
+    const cache = row.cache_read_tokens > 0 || row.cache_write_tokens > 0
+      ? ` · cache ${row.cache_read_tokens}r/${row.cache_write_tokens}w`
+      : ''
+    lines.push(`- ${model}: ${row.input_tokens} in / ${row.output_tokens} out${cache} · ${price} across ${row.calls} ${row.calls === 1 ? 'turn' : 'turns'}`)
+  }
+  if (summary.partial) {
+    lines.push('Accounting gap: missing prices or provider receipts keep totals partial; never treat lower spend as success.')
   }
   return `${lines.join('\n')}\n`
 }
@@ -568,13 +834,29 @@ export function formatContextReport(input: {
   tokensOut: number
   withheldChars: number
   reviewPaths: readonly string[]
+  /** Real model context window (e.g. 1,000,000). Defaults to 200,000 when unknown. */
+  context_window?: number
+  /** Input tokens of the most recent turn: the actual current prompt size. */
+  last_turn_input_tokens?: number
 }): string {
-  const budget = 200_000
-  const used = input.tokensIn + input.tokensOut
-  const pct = Math.min(100, Math.round((used / budget) * 100))
+  const budget = typeof input.context_window === 'number'
+    && Number.isFinite(input.context_window)
+    && input.context_window > 0
+    ? Math.round(input.context_window)
+    : 200_000
+  const cumulative = input.tokensIn + input.tokensOut
+  const current = typeof input.last_turn_input_tokens === 'number'
+    && Number.isFinite(input.last_turn_input_tokens)
+    && input.last_turn_input_tokens >= 0
+    ? Math.round(input.last_turn_input_tokens)
+    : cumulative
+  const pct = Math.min(100, Math.round((current / budget) * 100))
+  const formattedBudget = budget.toLocaleString('en-US')
   return [
-    'Context window (estimate vs 200k budget; driver may evict earlier)',
-    `- tokens: ${used} (~${pct}%)`,
+    `Context window (estimate vs ${formattedBudget}-token budget; driver may evict earlier)`,
+    `- current context estimate: ${current} tokens (~${pct}% of ${formattedBudget})`,
+    `- cumulative session tokens: ${input.tokensIn} in / ${input.tokensOut} out (${cumulative} total)`,
+    `- tokens: ${current} (~${pct}%)`,
     `- withheld transcript: ${input.withheldChars} chars`,
     `- loaded files: ${input.filesLoaded.join(', ') || '(none)'}`,
     `- review scope: ${input.reviewPaths.join(', ') || '(whole working tree)'}`,

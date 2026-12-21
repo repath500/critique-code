@@ -63,10 +63,42 @@ function specifierNames(specifier: string): string[] {
 export class RepositoryIntelligenceQueries {
   readonly #snapshot: RepositoryIntelligenceSnapshot
   readonly #files: ReadonlyMap<string, RepositoryIntelligenceFile>
+  #importers?: Map<string, Set<RepositoryIntelligenceFile>>
 
   constructor(snapshot: RepositoryIntelligenceSnapshot) {
     this.#snapshot = structuredClone(snapshot)
-    this.#files = new Map(snapshot.files.map((file) => [file.path, file]))
+    this.#files = new Map(this.#snapshot.files.map((file) => [file.path, file]))
+  }
+
+  #importersOf(target: string): Iterable<RepositoryIntelligenceFile> {
+    if (!this.#importers) {
+      this.#importers = new Map()
+      for (const file of this.#snapshot.files) {
+        for (const item of file.imports) {
+          const resolved = this.#resolveImport(file.path, item)
+          if (!resolved) continue
+          let importers = this.#importers.get(resolved)
+          if (!importers) {
+            importers = new Set()
+            this.#importers.set(resolved, importers)
+          }
+          importers.add(file)
+        }
+      }
+    }
+    return this.#importers.get(target) ?? []
+  }
+
+  #referenceCandidates(target: string): Set<RepositoryIntelligenceFile> {
+    const candidates = new Set(this.#importersOf(target))
+    const ownFile = this.#files.get(target)
+    if (ownFile) candidates.add(ownFile)
+    if (extensionOf(target) === '.go') {
+      for (const file of this.#snapshot.files) {
+        if (sameGoPackage(file.path, target)) candidates.add(file)
+      }
+    }
+    return candidates
   }
 
   definitions(name: string): SymbolLocation[] {
@@ -86,7 +118,7 @@ export class RepositoryIntelligenceQueries {
 
   references(symbol: SymbolLocation): ReferenceLocation[] {
     const references: ReferenceLocation[] = []
-    for (const file of this.#snapshot.files) {
+    for (const file of this.#referenceCandidates(symbol.path)) {
       for (const item of file.imports) {
         if (this.#resolveImport(file.path, item) !== symbol.path) continue
         if (item.bindings.length > 0 && !item.bindings.some((binding) => binding.imported === symbol.name || binding.imported === '*')) continue
@@ -129,7 +161,8 @@ export class RepositoryIntelligenceQueries {
 
   testsForSymbol(symbol: SymbolLocation): string[] {
     const tests = new Set<string>()
-    for (const file of this.#snapshot.files.filter((candidate) => candidate.is_test)) {
+    for (const file of this.#referenceCandidates(symbol.path)) {
+      if (!file.is_test) continue
       if (file.imports.some((item) => {
         if (this.#resolveImport(file.path, item) !== symbol.path) return false
         return item.bindings.length === 0 || item.bindings.some((binding) => binding.imported === symbol.name || binding.imported === '*')
@@ -157,11 +190,9 @@ export class RepositoryIntelligenceQueries {
             if (!dependencies.has(resolved) || level + 1 < boundedDepth) next.add(resolved)
           } else if (item.specifier.startsWith('.')) unresolved.add(`${file.path}:${item.specifier}`)
         }
-        for (const candidate of this.#snapshot.files) {
-          if (candidate.imports.some((item) => this.#resolveImport(candidate.path, item) === filePath)) {
-            if (candidate.path !== center) dependents.add(candidate.path)
-            next.add(candidate.path)
-          }
+        for (const candidate of this.#importersOf(filePath)) {
+          if (candidate.path !== center) dependents.add(candidate.path)
+          next.add(candidate.path)
         }
       }
       frontier = next

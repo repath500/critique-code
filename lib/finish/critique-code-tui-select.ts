@@ -11,12 +11,14 @@ const CLEAR_DOWN = '\x1b[J'
 export type ArrowSelectStream = {
   isTTY?: boolean
   isRaw?: boolean
+  columns?: number
+  rows?: number
   setRawMode?(mode: boolean): void
   resume?(): void
   pause?(): void
-  on(event: 'data', listener: (chunk: Buffer | string) => void): unknown
-  off?(event: 'data', listener: (chunk: Buffer | string) => void): unknown
-  removeListener?(event: 'data', listener: (chunk: Buffer | string) => void): unknown
+  on(event: 'data' | 'end' | 'close', listener: (chunk: Buffer | string) => void): unknown
+  off?(event: 'data' | 'end' | 'close', listener: (chunk: Buffer | string) => void): unknown
+  removeListener?(event: 'data' | 'end' | 'close', listener: (chunk: Buffer | string) => void): unknown
 }
 
 export type ConsumeKey = {
@@ -33,13 +35,29 @@ export async function selectWithArrowKeys(input: {
   items: readonly SettingsMenuRow[]
   color: boolean
   columns?: number
+  rows?: number
+  escTimeoutMs?: number
 }): Promise<string | undefined> {
   if (input.items.length === 0) return undefined
-  const width = Number.isFinite(input.columns) && (input.columns ?? 0) > 0 ? Math.max(48, input.columns!) : 80
+  const streamColumns = (input.stdin as { columns?: number }).columns
+  const streamRows = (input.stdin as { rows?: number }).rows
+  const columns = input.columns ?? streamColumns
+  const width = Number.isFinite(columns) && (columns ?? 0) > 0 ? Math.max(12, columns! - 1) : 80
+  const rows = input.rows ?? streamRows ?? process.stderr?.rows
+  const terminalRows = Number.isFinite(rows) && (rows ?? 0) > 0 ? Math.floor(rows!) : 24
+  const escTimeoutMs = Math.max(10, Math.min(input.escTimeoutMs ?? 40, 250))
   let selected = 0
   let query = ''
   let painted = 0
-  const visible = () => filterMenuRows(input.items, query)
+  let filtered = filterMenuRows(input.items, query)
+  let previous = query
+  const visible = () => {
+    if (previous !== query) {
+      previous = query
+      filtered = filterMenuRows(input.items, query)
+    }
+    return filtered
+  }
   const render = () => {
     const items = visible()
     if (selected >= items.length) selected = Math.max(0, items.length - 1)
@@ -49,6 +67,7 @@ export async function selectWithArrowKeys(input: {
       selected,
       query,
       width,
+      terminalRows,
       color: input.color,
     })
     const lines = (panel.match(/\n/g) ?? []).length
@@ -67,16 +86,37 @@ export async function selectWithArrowKeys(input: {
   return await new Promise<string | undefined>((resolve) => {
     let buf = ''
     let done = false
+    let escTimer: ReturnType<typeof setTimeout> | undefined
+    const clearEscTimer = () => {
+      if (!escTimer) return
+      clearTimeout(escTimer)
+      escTimer = undefined
+    }
+    // Restores the terminal on every exit path: a key, stdin ending (EOF,
+    // closed pipe), or the process exiting mid-menu. Otherwise the shell is
+    // left in raw mode with no cursor.
+    const restoreOnExit = () => {
+      stdin.setRawMode?.(wasRaw)
+      input.write(SHOW_CURSOR)
+    }
+    const onEnd = () => finish(undefined)
     const finish = (value: string | undefined) => {
       if (done) return
       done = true
+      clearEscTimer()
       stdin.off?.('data', onData)
       stdin.removeListener?.('data', onData)
-      stdin.setRawMode?.(wasRaw)
-      input.write(SHOW_CURSOR)
+      stdin.off?.('end', onEnd)
+      stdin.removeListener?.('end', onEnd)
+      stdin.off?.('close', onEnd)
+      stdin.removeListener?.('close', onEnd)
+      process.off('exit', restoreOnExit)
+      if (painted) input.write(`\x1b[${painted}F${CLEAR_DOWN}`)
+      restoreOnExit()
       resolve(value)
     }
     const onData = (chunk: Buffer | string) => {
+      clearEscTimer()
       buf += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
       while (buf.length > 0 && !done) {
         const parsed = consumeKey(buf, { typeToFilter: true })
@@ -125,8 +165,27 @@ export async function selectWithArrowKeys(input: {
           }
         }
       }
+      // A lone Esc (or a truncated CSI/SS3 prefix) never completes in
+      // consumeKey, so disambiguate with a short timer: if no more bytes
+      // arrive within escTimeoutMs it was a real Esc press, not the start
+      // of an arrow-key sequence. The timer stays ref'd so the pending
+      // promise always settles; finish()/onData clear it.
+      const isIncompleteEscape = buf === '\x1b' || buf === '\x1b[' || buf === '\x1bO'
+      if (!done && isIncompleteEscape) {
+        escTimer = setTimeout(() => {
+          escTimer = undefined
+          if (!done && (buf === '\x1b' || buf === '\x1b[' || buf === '\x1bO')) {
+            buf = ''
+            const back = input.items.find((item) => item.value === 'back' || item.value === 'done')
+            finish(back?.value)
+          }
+        }, escTimeoutMs)
+      }
     }
     stdin.on('data', onData)
+    stdin.on('end', onEnd)
+    stdin.on('close', onEnd)
+    process.once('exit', restoreOnExit)
   })
 }
 
@@ -138,6 +197,8 @@ export function consumeKey(buffer: string, options?: { typeToFilter?: boolean })
   if (buffer === '\x1b') return undefined
   if (buffer.startsWith('\x1b')) return { key: 'esc', rest: buffer.slice(1) }
   const first = buffer[0]
+  if (first === '\x10') return { key: 'up', rest: buffer.slice(1) }
+  if (first === '\x0e') return { key: 'down', rest: buffer.slice(1) }
   if (first === '\r' || first === '\n') return { key: 'enter', rest: buffer.slice(1) }
   if (first === '\x03') return { key: 'esc', rest: buffer.slice(1) }
   if (first === '\x7f' || first === '\x08') return { key: 'backspace', rest: buffer.slice(1) }
@@ -159,7 +220,7 @@ export type ArrowSettingsUi = {
 
 export function tryCreateArrowSettingsUi(input: {
   stdin: ArrowSelectStream
-  stderr: { write(chunk: string): void; columns?: number }
+  stderr: { write(chunk: string): void; columns?: number; rows?: number }
   color: boolean
 }): ArrowSettingsUi | undefined {
   if (input.stdin.isTTY !== true || typeof input.stdin.setRawMode !== 'function') return undefined
@@ -172,6 +233,7 @@ export function tryCreateArrowSettingsUi(input: {
         items,
         color: input.color,
         columns: input.stderr.columns,
+        rows: input.stderr.rows ?? (input.stdin as { rows?: number }).rows,
       })
     },
     async prompt() {

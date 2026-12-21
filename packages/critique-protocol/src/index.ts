@@ -9,19 +9,20 @@ export * from './author-controller.js'
 export * from './review-lab.js'
 export * from './critique-code-harness.js'
 export * from './context-pack.js'
+export * from './decision-model.js'
 export * from './threat-model.js'
 export * from './dynamic-proof.js'
 export * from './dynamic-proof-driver.js'
 export * from './schemas.js'
 
 import { FINISH_EXIT_CODES } from './constants.js'
-import type { FinishOutcome, FinishResult } from './schemas.js'
+import type { FinishOutcome, FinishResult, FinishResultV2 } from './schemas.js'
 
 export function exitCodeForOutcome(outcome: FinishOutcome): number {
   return FINISH_EXIT_CODES[outcome]
 }
 
-export function exitCodeForResult(result: FinishResult): number {
+export function exitCodeForResult(result: FinishResult | FinishResultV2): number {
   if (!result.outcome) return 5
   return exitCodeForOutcome(result.outcome)
 }

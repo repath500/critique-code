@@ -27,6 +27,7 @@ const capabilityStage: Record<CheckCapabilityId, ProofCampaignStage> = {
   'scan.dependencies': 'static',
   'scan.static': 'static',
   'scan.dataflow': 'static',
+  'scan.codeql': 'static',
   'typecheck.native': 'static',
   'lint.native': 'static',
   'lint.shell': 'static',
@@ -42,6 +43,7 @@ const capabilityStage: Record<CheckCapabilityId, ProofCampaignStage> = {
   'coverage.changed': 'coverage',
   'mutation.changed': 'mutation',
   'performance.benchmark': 'benchmark',
+  'proof.property': 'reproduction',
   'docs.check': 'recon',
 }
 
@@ -75,6 +77,21 @@ function compileSteps(hypothesis: HypothesisLedgerRecord): StaticStep[] {
         ? [reproduction?.step_id, coverage?.step_id].filter((value): value is string => Boolean(value))
         : [],
   }))
+}
+
+/**
+ * What a fresh Campaign for this Hypothesis can use: `demand_units` runs every
+ * compiled step once; `floor_units` reaches the first reproduction (or the
+ * first step when the plan has no reproduction), the least that buys proof.
+ */
+export function proofCampaignBudgetDemand(rawHypothesis: HypothesisLedgerRecord): { demand_units: number; floor_units: number } {
+  const steps = compileSteps(hypothesisLedgerRecordSchema.parse(rawHypothesis))
+  const demand = steps.reduce((sum, step) => sum + step.cost_units, 0)
+  const reproduction = steps.findIndex((step) => step.stage === 'reproduction')
+  const floor = reproduction < 0
+    ? steps[0]?.cost_units ?? 0
+    : steps.slice(0, reproduction + 1).reduce((sum, step) => sum + step.cost_units, 0)
+  return { demand_units: demand, floor_units: floor }
 }
 
 function campaignIdentity(hypothesis: HypothesisLedgerRecord, steps: readonly StaticStep[]): string {
@@ -204,6 +221,12 @@ export type ProofCampaignControllerOptions = {
   proofs: Pick<ProofExecutionController, 'execute'>
   now?: () => Date
   max_attempts_per_step?: number
+  /**
+   * Maximum proof steps executing at once. Default 2. Steps are still decided
+   * in compiled order, and a step with `depends_on` waits for its prerequisites
+   * to settle, so budget accounting and records match sequential execution.
+   */
+  step_concurrency?: number
 }
 
 export type RunProofCampaignOptions = {
@@ -222,11 +245,13 @@ export class ProofCampaignController {
   readonly #proofs: Pick<ProofExecutionController, 'execute'>
   readonly #now: () => Date
   readonly #maxAttempts: number
+  readonly #stepConcurrency: number
 
   constructor(options: ProofCampaignControllerOptions) {
     this.#proofs = options.proofs
     this.#now = options.now ?? (() => new Date())
     this.#maxAttempts = Math.max(1, Math.min(options.max_attempts_per_step ?? 2, 10))
+    this.#stepConcurrency = Math.max(1, Math.min(Math.floor(options.step_concurrency ?? 2), 8))
   }
 
   async run(rawHypothesis: HypothesisLedgerRecord, options: RunProofCampaignOptions): Promise<ProofCampaignRecord> {
@@ -249,6 +274,13 @@ export class ProofCampaignController {
       : { ...structuredClone(step), status: 'pending', attempts: [] })
     let spent = steps.flatMap((step) => step.attempts).reduce((sum, attempt) => sum + attempt.cost_units, 0)
 
+    // Decisions (skip, defer, budget) are made strictly in compiled order and
+    // budget is reserved synchronously at decision time, exactly as in a
+    // sequential loop. Only execution overlaps: an independent step launches
+    // without waiting for earlier steps to finish, while a step with
+    // `depends_on` waits for those executions before its prerequisite check.
+    const executions = new Map<string, Promise<void>>()
+    const active = new Set<Promise<void>>()
     for (const step of steps) {
       if (step.status === 'completed' || step.status === 'skipped') continue
       if (step.status === 'failed' && (!options.retry_failed || step.attempts.length >= this.#maxAttempts)) continue
@@ -266,6 +298,7 @@ export class ProofCampaignController {
         step.reason = 'Changed-region proof requires at least one state-bound Hypothesis line range.'
         continue
       }
+      await Promise.all(step.depends_on.map((id) => executions.get(id)).filter((item): item is Promise<void> => Boolean(item)))
       const prerequisite = prerequisiteDecision(step, steps)
       if (prerequisite.status) {
         step.status = prerequisite.status
@@ -280,26 +313,14 @@ export class ProofCampaignController {
 
       const sequence = step.attempts.length + 1
       const attemptId = identifier('proofa', { campaign_id: campaignId, step_id: step.step_id, sequence })
-      const startedAt = this.#now().toISOString()
       spent += step.cost_units
-      try {
-        const execution = proofExecutionRecordSchema.parse(await this.#proofs.execute(hypothesis, step.queue_entry))
-        step.attempts.push({
-          attempt_id: attemptId, sequence, status: 'completed', cost_units: step.cost_units,
-          execution, started_at: startedAt, completed_at: this.#now().toISOString(),
-        })
-        step.status = 'completed'
-      } catch (error) {
-        const message = redactCapsuleText(error instanceof Error ? error.message : String(error)).text.slice(0, 2_000).trim()
-          || 'Proof controller failed without a safe error message.'
-        step.attempts.push({
-          attempt_id: attemptId, sequence, status: 'controller_error', cost_units: step.cost_units,
-          error_message: message, started_at: startedAt, completed_at: this.#now().toISOString(),
-        })
-        step.status = 'failed'
-        step.reason = message
-      }
+      while (active.size >= this.#stepConcurrency) await Promise.race(active)
+      const execution = this.#attempt(hypothesis, step, attemptId, sequence)
+      const tracked = execution.finally(() => { active.delete(tracked) })
+      active.add(tracked)
+      executions.set(step.step_id, tracked)
     }
+    await Promise.all(executions.values())
 
     const evidenceIds = [...new Set(steps.flatMap((step) => step.attempts)
       .flatMap((attempt) => attempt.execution?.evidence?.evidence_id ? [attempt.execution.evidence.evidence_id] : []))].sort()
@@ -327,5 +348,32 @@ export class ProofCampaignController {
       started_at: initialTime,
       updated_at: this.#now().toISOString(),
     })
+  }
+
+  /** Execute one budgeted attempt; controller errors are recorded, never thrown. */
+  async #attempt(
+    hypothesis: HypothesisLedgerRecord,
+    step: ProofCampaignStep,
+    attemptId: string,
+    sequence: number,
+  ): Promise<void> {
+    const startedAt = this.#now().toISOString()
+    try {
+      const execution = proofExecutionRecordSchema.parse(await this.#proofs.execute(hypothesis, step.queue_entry))
+      step.attempts.push({
+        attempt_id: attemptId, sequence, status: 'completed', cost_units: step.cost_units,
+        execution, started_at: startedAt, completed_at: this.#now().toISOString(),
+      })
+      step.status = 'completed'
+    } catch (error) {
+      const message = redactCapsuleText(error instanceof Error ? error.message : String(error)).text.slice(0, 2_000).trim()
+        || 'Proof controller failed without a safe error message.'
+      step.attempts.push({
+        attempt_id: attemptId, sequence, status: 'controller_error', cost_units: step.cost_units,
+        error_message: message, started_at: startedAt, completed_at: this.#now().toISOString(),
+      })
+      step.status = 'failed'
+      step.reason = message
+    }
   }
 }

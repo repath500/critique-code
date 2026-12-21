@@ -21,10 +21,12 @@ export type DynamicProofToolset = {
   python_coverage?: InstalledCheckTool
   javascript_mutation?: InstalledCheckTool
   python_mutation?: InstalledCheckTool
+  javascript_property?: InstalledCheckTool
+  python_property?: InstalledCheckTool
   benchmark?: InstalledCheckTool
 }
 
-const resources: Record<'browser' | 'coverage' | 'mutation' | 'benchmark', CheckResourceEnvelope> = {
+const resources: Record<'browser' | 'coverage' | 'mutation' | 'property' | 'benchmark', CheckResourceEnvelope> = {
   browser: {
     wall_timeout_ms: 10 * 60_000, cpu_time_ms: 8 * 60_000, memory_mb: 4_096,
     process_limit: 256, open_file_limit: 4_096, output_bytes: 16 * 1024 * 1024, artifact_bytes: 96 * 1024 * 1024,
@@ -36,6 +38,10 @@ const resources: Record<'browser' | 'coverage' | 'mutation' | 'benchmark', Check
   mutation: {
     wall_timeout_ms: 30 * 60_000, cpu_time_ms: 25 * 60_000, memory_mb: 8_192,
     process_limit: 256, open_file_limit: 8_192, output_bytes: 32 * 1024 * 1024, artifact_bytes: 128 * 1024 * 1024,
+  },
+  property: {
+    wall_timeout_ms: 15 * 60_000, cpu_time_ms: 12 * 60_000, memory_mb: 4_096,
+    process_limit: 256, open_file_limit: 4_096, output_bytes: 16 * 1024 * 1024, artifact_bytes: 32 * 1024 * 1024,
   },
   benchmark: {
     wall_timeout_ms: 20 * 60_000, cpu_time_ms: 18 * 60_000, memory_mb: 4_096,
@@ -104,6 +110,9 @@ function toolFor(recipe: DynamicProofRecipe, tools: DynamicProofToolset): Instal
   }
   if (recipe.capability === 'mutation.changed') {
     return recipe.implementation === 'javascript-stryker' ? tools.javascript_mutation : tools.python_mutation
+  }
+  if (recipe.capability === 'proof.property') {
+    return recipe.implementation === 'javascript-fast-check' ? tools.javascript_property : tools.python_property
   }
   return tools.benchmark
 }
@@ -202,6 +211,24 @@ function benchmarkDefinition(recipe: Extract<DynamicProofRecipe, { capability: '
   }
 }
 
+function propertyDefinition(recipe: Extract<DynamicProofRecipe, { capability: 'proof.property' }>, tool: InstalledCheckTool): CheckCapabilityDefinition {
+  const stem = outputStem(recipe)
+  return {
+    capability: recipe.capability, variant_id: `property-${stem}`, operations: ['reproduce'], executable: tool.executable,
+    tool: tool.provenance, dependencies: [recipe.recipe_dependency], resources: resources.property,
+    artifact_capture: { files: [] }, network: { mode: 'disabled', allowed_hosts: [] },
+    writes: { mode: 'temporary_only', allowed_paths: [] }, parser: 'exit-code.v1',
+    evidence_policy: 'falsification-resistant.v1', proof_semantics: 'repository_test',
+    selection_source: selectionSource(tool), matches: exactMatch(recipe),
+    buildArguments(request) {
+      return {
+        args: ['run', '--recipe', recipe.recipe_dependency.path, '--recipe-id', recipe.recipe_id],
+        relevant_paths: request.target.paths,
+      }
+    },
+  }
+}
+
 /**
  * Deep Dynamic Proof Recipe Module. Callers provide content-bound recipes and
  * installed Adapters; exact matching, argv, artifact, policy, and semantics
@@ -220,6 +247,7 @@ export function dynamicProofCapabilityDefinitions(input: {
     if (recipe.capability === 'browser.probe') definitions.push(browserDefinition(recipe, tool))
     else if (recipe.capability === 'coverage.changed') definitions.push(coverageDefinition(recipe, tool))
     else if (recipe.capability === 'mutation.changed') definitions.push(mutationDefinition(recipe, tool))
+    else if (recipe.capability === 'proof.property') definitions.push(propertyDefinition(recipe, tool))
     else definitions.push(benchmarkDefinition(recipe, tool))
   }
   return definitions

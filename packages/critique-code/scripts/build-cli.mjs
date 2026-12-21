@@ -1,12 +1,13 @@
 import { existsSync } from 'node:fs'
 import { spawn } from 'node:child_process'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = dirname(fileURLToPath(import.meta.url))
 const packageRoot = join(root, '..')
-const outfile = join(packageRoot, 'dist/cli.js')
+const outdir = join(packageRoot, 'dist')
+const outfile = join(outdir, 'cli.js')
 const repoRoot = join(packageRoot, '../..')
 const protocol = join(packageRoot, '../critique-protocol/src/index.ts')
 const esbuildBin = [
@@ -21,14 +22,28 @@ await writeFile(join(repoRoot, 'lib/finish/critique-code-version.ts'), `// Gener
 export const CRITIQUE_CODE_VERSION = ${JSON.stringify(packageInfo.version)}
 `)
 
+// Stale chunks from a previous build would ship in the package.
+await rm(outdir, { recursive: true, force: true })
+
 const args = [
   join(packageRoot, 'src/cli.ts'),
   '--bundle',
   '--platform=node',
   '--format=esm',
+  '--target=node20.19',
+  // Each lazily imported command becomes its own chunk, so `--version`,
+  // `help`, and `review` parse only the code they run.
+  '--splitting',
+  `--outdir=${outdir}`,
+  '--entry-names=[name]',
+  '--chunk-names=chunks/[name]-[hash]',
+  '--minify-whitespace',
+  '--minify-syntax',
+  '--legal-comments=none',
   '--banner:js=import { createRequire as __critiqueCreateRequire } from "node:module"; const require = __critiqueCreateRequire(import.meta.url);',
-  `--outfile=${outfile}`,
   '--external:@earendil-works/pi-coding-agent',
+  '--external:@earendil-works/pi-tui',
+  '--external:@earendil-works/pi-ai',
   '--external:ffmpeg-static',
   '--external:typebox',
   '--external:typescript',

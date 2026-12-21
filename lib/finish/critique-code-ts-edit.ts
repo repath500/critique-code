@@ -1,4 +1,6 @@
-import ts from 'typescript'
+import type TS from 'typescript'
+
+import { loadTypeScript } from './lazy-typescript.ts'
 
 const TS_IDENTIFIER = /^[A-Za-z_$][\w$]*$/
 
@@ -19,6 +21,7 @@ export function renameTsIdentifier(input: {
     return { ok: false, source, replacements: 0, error: 'from and to must be valid TypeScript identifiers' }
   }
 
+  const ts = loadTypeScript()
   const fileName = input.fileName ?? 'file.ts'
   const kind = /\.[jt]sx$/i.test(fileName) ? ts.ScriptKind.TSX : ts.ScriptKind.TS
   const sourceFile = ts.createSourceFile(
@@ -30,7 +33,7 @@ export function renameTsIdentifier(input: {
   )
 
   const starts: number[] = []
-  const visit = (node: ts.Node) => {
+  const visit = (node: TS.Node) => {
     if (ts.isIdentifier(node) && node.text === from) {
       starts.push(node.getStart(sourceFile))
     }

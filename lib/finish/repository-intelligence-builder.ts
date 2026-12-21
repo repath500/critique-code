@@ -6,6 +6,7 @@ import {
   type RepositoryIntelligenceSnapshot,
 } from '@critique/protocol'
 import { canonicalCritiqueJson } from './handoff.ts'
+import { mapBounded } from './check-dag-runner.ts'
 import { defaultRepositoryLanguageParsers } from './repository-intelligence-language-parsers.ts'
 import type { RepositoryLanguageParser } from './repository-intelligence-parser.ts'
 import type { RepositorySourceAdapter } from './repository-intelligence-source.ts'
@@ -16,10 +17,25 @@ export type RepositoryIntelligenceBuilderOptions = {
   store: RepositoryIntelligenceStore
   parsers?: readonly RepositoryLanguageParser[]
   now?: () => Date
+  /** Bounded parallelism for reading and parsing changed files. Default 8. */
+  parse_concurrency?: number
 }
 
 export function repositoryKey(identity: string): string {
   return `repo_${createHash('sha256').update(identity).digest('hex').slice(0, 24)}`
+}
+
+/**
+ * Canonical digest of a snapshot's identity-bearing content. Shared by the
+ * builder and by any store that re-verifies a persisted snapshot, so reader
+ * and writer can never disagree about what a valid digest is.
+ */
+export function repositoryIntelligenceSnapshotDigest(input: {
+  repository_key: string
+  state_digest: string
+  files: readonly RepositoryIntelligenceFile[]
+}): `sha256:${string}` {
+  return snapshotDigest({ repository_key: input.repository_key, state_digest: input.state_digest, files: input.files })
 }
 
 function snapshotDigest(input: unknown): `sha256:${string}` {
@@ -32,8 +48,10 @@ export class RepositoryIntelligenceBuilder {
   readonly #store: RepositoryIntelligenceStore
   readonly #parsers: readonly RepositoryLanguageParser[]
   readonly #now: () => Date
+  readonly #parseConcurrency: number
 
   constructor(options: RepositoryIntelligenceBuilderOptions) {
+    this.#parseConcurrency = Math.max(1, Math.min(options.parse_concurrency ?? 8, 64))
     const parsers = options.parsers ?? defaultRepositoryLanguageParsers()
     if (parsers.length === 0) throw new Error('Repository Intelligence requires at least one parser Adapter.')
     const parserIds = new Set(parsers.map((parser) => parser.parser_id))
@@ -59,25 +77,33 @@ export class RepositoryIntelligenceBuilder {
     let reusedFiles = 0
     let skippedFiles = 0
 
-    for (const descriptor of descriptors) {
+    // Bounded-parallel read+parse of changed files; unchanged digest+parser
+    // records are reused without touching disk. Outcomes are folded back in
+    // descriptor order so counts and limitations stay deterministic.
+    type Outcome = { kind: 'skipped' } | { kind: 'reused' | 'parsed'; file: RepositoryIntelligenceFile } | { kind: 'failed'; limitation: string }
+    const outcomes = await mapBounded(descriptors, this.#parseConcurrency, async (descriptor): Promise<Outcome> => {
       const parser = this.#parsers.find((candidate) => candidate.supports(descriptor.path))
-      if (!parser) {
-        skippedFiles += 1
-        continue
-      }
+      if (!parser) return { kind: 'skipped' }
       const prior = previousByPath.get(descriptor.path)
       if (prior?.content_digest === descriptor.content_digest && prior.parser_id === parser.parser_id) {
-        files.push(prior)
-        reusedFiles += 1
-        continue
+        return { kind: 'reused', file: prior }
       }
       try {
         const content = await this.#source.read(input.repository_root, descriptor)
-        files.push(parser.parse({ ...descriptor, content }))
-        parsedFiles += 1
+        return { kind: 'parsed', file: parser.parse({ ...descriptor, content }) }
       } catch (error) {
-        limitations.push(`${descriptor.path}: ${error instanceof Error ? error.message : String(error)}`)
+        return { kind: 'failed', limitation: `${descriptor.path}: ${error instanceof Error ? error.message : String(error)}` }
+      }
+    })
+    for (const outcome of outcomes) {
+      if (outcome.kind === 'skipped') skippedFiles += 1
+      else if (outcome.kind === 'failed') {
+        limitations.push(outcome.limitation)
         skippedFiles += 1
+      } else {
+        files.push(outcome.file)
+        if (outcome.kind === 'reused') reusedFiles += 1
+        else parsedFiles += 1
       }
     }
     files.sort((left, right) => left.path.localeCompare(right.path))
@@ -102,7 +128,12 @@ export class RepositoryIntelligenceBuilder {
       },
       built_at: this.#now().toISOString(),
     })
-    await this.#store.save(snapshot)
+    try {
+      await this.#store.save(snapshot)
+    } catch {
+      // A store only enables reuse on a later build. Failing to save must not
+      // discard a graph that was built correctly from the current files.
+    }
     return structuredClone(snapshot)
   }
 }

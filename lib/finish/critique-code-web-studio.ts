@@ -61,10 +61,10 @@ export function dualModelBadges(input: {
 
 export function contextBudgetTokens(modelId: string): number {
   const id = modelId.toLowerCase()
-  if (id.includes('grok-4.6') || id.includes('500k')) return 500_000
+  if (id.includes('grok-4.7') || id.includes('500k')) return 500_000
   if (
-    id.includes('kimi-k3')
-    || id.includes('gemini-3.7')
+    id.includes('kimi-k3.1')
+    || id.includes('gemini-4')
     || id.includes('1m')
     || id.includes('1m flash')
   ) {

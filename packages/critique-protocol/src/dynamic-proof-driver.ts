@@ -115,6 +115,24 @@ const performanceConfigSchema = z.object({
   iterations_per_sample: z.number().int().min(1).max(1_000_000),
 }).strict()
 
+const javascriptPropertyConfigSchema = z.object({
+  ...commonShape,
+  implementation: z.literal('property-fast-check'),
+  property_file: checkRelativePathSchema,
+  property_name: boundedText(256).optional(),
+  seed: z.number().int().nonnegative().max(2_147_483_647).optional(),
+  num_runs: z.number().int().min(1).max(10_000).optional(),
+}).strict()
+
+const pythonPropertyConfigSchema = z.object({
+  ...commonShape,
+  implementation: z.literal('property-hypothesis'),
+  property_file: checkRelativePathSchema,
+  property_name: boundedText(256).optional(),
+  seed: z.number().int().nonnegative().max(2_147_483_647).optional(),
+  num_runs: z.number().int().min(1).max(10_000).optional(),
+}).strict()
+
 export const dynamicProofDriverConfigSchema = z.discriminatedUnion('implementation', [
   browserConfigSchema,
   javascriptCoverageConfigSchema,
@@ -122,6 +140,8 @@ export const dynamicProofDriverConfigSchema = z.discriminatedUnion('implementati
   javascriptMutationConfigSchema,
   pythonMutationConfigSchema,
   performanceConfigSchema,
+  javascriptPropertyConfigSchema,
+  pythonPropertyConfigSchema,
 ]).superRefine((value, context) => {
   const canonical = (items: readonly string[]) => new Set(items).size === items.length
     && JSON.stringify([...items].sort()) === JSON.stringify(items)

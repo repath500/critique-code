@@ -11,10 +11,18 @@ import {
 import { z } from 'zod'
 
 import { ContextPackCompiler } from './context-pack-compiler.ts'
+import type { ScipCodeGraph } from './scip/scip-index.ts'
+import type { SemanticProviders } from './retrieval/providers.ts'
 import { CritiqueCodeHarness } from './critique-code-harness.ts'
+import type { DecisionEventStore, DecisionScheduler } from './decision-model/index.ts'
 import { EgressController, PatternSecretScannerAdapter } from './egress-controller.ts'
 import { PiAdjudicatorController } from './pi-adjudicator.ts'
 import { PiCheckToolProjection, createPiCheckProjectedTool, type CheckRequestController, type PiProjectedTool } from './pi-check-tool.ts'
+import {
+  PiHistoryToolProjection,
+  createPiHistoryProjectedTool,
+  type ReviewHistoryToolBackend,
+} from './pi-history-tool.ts'
 import { PiIntelligenceToolProjection, createPiIntelligenceProjectedTool } from './pi-intelligence-tool.ts'
 import { PiReviewSessionProvider, type PiKernelDriver, type PiProviderGeneration } from './pi-session-harness.ts'
 import {
@@ -48,7 +56,29 @@ export type ComposeCritiqueCodeKernelInput = {
   state: StateRef
   now?: () => Date
   intelligence?: RepositoryIntelligenceSnapshot
+  /** Optional bounded read-only history & knowledge-base backend for `critique_history`. */
+  history_backend?: ReviewHistoryToolBackend
+  /** Optional shadow/active-optional decision scheduler for context & investigation ranking. */
+  decision_scheduler?: Pick<DecisionScheduler, 'decide'>
+  /** Optional outcome sink linked to `decision_scheduler` for closed-loop counterfactual learning. */
+  decision_outcomes?: Pick<DecisionEventStore, 'appendOutcome'>
   egress?: EgressController
+  /**
+   * Paid deep-review context wiring, resolved once per run by the caller
+   * (`resolveDeepReviewWiring`): SCIP exact candidates and hybrid semantic
+   * retrieval feed the Context Pack compiler only when entitled + flagged.
+   */
+  deep_review?: {
+    scipContext?: boolean
+    semanticRetrieval?: boolean
+    scipIndex?: ScipCodeGraph | null
+    scipIndexProvider?: (input: {
+      repository_root: string
+      repository_state_digest: string
+      capsule: import('../change-capsule/index.ts').ChangeCapsule
+    }) => Promise<ScipCodeGraph | null>
+    retrievalProviders?: SemanticProviders | null
+  }
   on_generation?: (generation: PiProviderGeneration) => void | Promise<void>
   close?: () => Promise<void>
 }
@@ -187,8 +217,12 @@ export function parseCritiqueCodeModels(value: string | undefined): SpecialistMo
   return trimmed.split(',').flatMap((part) => {
     const item = part.trim()
     if (!item) return []
-    if (item.includes(':')) {
-      const separator = item.indexOf(':')
+    const slash = item.indexOf('/')
+    const firstColon = item.indexOf(':')
+    // Colon-delimited `provider:family:model_id` has its first `:` before any `/`.
+    // Slash-delimited OpenRouter ids may carry `:free` / `:nitro` / `:exacto` suffixes after `/`.
+    if (firstColon >= 0 && (slash === -1 || firstColon < slash)) {
+      const separator = firstColon
       const familySeparator = item.indexOf(':', separator + 1)
       if (separator <= 0 || familySeparator <= separator + 1 || familySeparator === item.length - 1) {
         throw new Error('Model identity must be provider:family:model_id or provider/model.')
@@ -199,7 +233,7 @@ export function parseCritiqueCodeModels(value: string | undefined): SpecialistMo
         model_id: item.slice(familySeparator + 1),
       })]
     }
-    if (item.includes('/')) return [identityFromSlashRef(item)]
+    if (slash > 0) return [identityFromSlashRef(item)]
     throw new Error('Model identity must be provider:family:model_id or provider/model.')
   })
 }
@@ -246,6 +280,12 @@ export function composeCritiqueCodeKernel(input: ComposeCritiqueCodeKernelInput)
           snapshot: input.intelligence,
         })))
       }
+      if (input.history_backend) {
+        tools.push(createPiHistoryProjectedTool(new PiHistoryToolProjection({
+          role,
+          backend: input.history_backend,
+        })))
+      }
       return tools
     },
   })
@@ -257,6 +297,20 @@ export function composeCritiqueCodeKernel(input: ComposeCritiqueCodeKernelInput)
       source: new LocalRepositorySourceAdapter(),
       egress,
       now,
+      ...(input.decision_scheduler ? { decision_scheduler: input.decision_scheduler } : {}),
+      ...(input.deep_review?.scipContext
+        ? {
+            scip: true,
+            ...(input.deep_review.scipIndex ? { scipIndex: input.deep_review.scipIndex } : {}),
+            ...(input.deep_review.scipIndexProvider ? { scipIndexProvider: input.deep_review.scipIndexProvider } : {}),
+          }
+        : {}),
+      ...(input.deep_review?.semanticRetrieval
+        ? {
+            semanticRetrieval: true,
+            retrievalProviders: input.deep_review.retrievalProviders ?? null,
+          }
+        : {}),
     }),
   })
   const campaigns = new ProofCampaignController({
@@ -269,7 +323,14 @@ export function composeCritiqueCodeKernel(input: ComposeCritiqueCodeKernelInput)
     now,
   })
   return {
-    harness: new CritiqueCodeHarness({ panel, campaigns, adjudicator, now }),
+    harness: new CritiqueCodeHarness({
+      panel,
+      campaigns,
+      adjudicator,
+      now,
+      ...(input.decision_scheduler ? { decision_scheduler: input.decision_scheduler } : {}),
+      ...(input.decision_outcomes ? { decision_outcomes: input.decision_outcomes } : {}),
+    }),
     specialist_models: specialistModels,
     adjudicator_models: adjudicatorModels,
     ...(input.close ? { close: input.close } : {}),

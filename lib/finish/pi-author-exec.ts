@@ -68,7 +68,11 @@ function safeAuthorEnvironment(): NodeJS.ProcessEnv {
   const environment: NodeJS.ProcessEnv = { NODE_ENV: process.env.NODE_ENV }
   for (const name of [
     'PATH', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'SHELL', 'LANG', 'LC_ALL',
-    'TERM', 'COLORTERM', 'NO_COLOR',
+    'TERM', 'COLORTERM', 'NO_COLOR', 'FORCE_COLOR',
+    // Non-secret local developer toolchain locations.
+    'PNPM_HOME', 'CARGO_HOME', 'RUSTUP_HOME', 'GOPATH', 'GOROOT', 'VIRTUAL_ENV',
+    'CONDA_PREFIX', 'NVM_DIR', 'VOLTA_HOME', 'ASDF_DIR', 'MISE_DATA_DIR',
+    'HOMEBREW_PREFIX', 'NODE_OPTIONS',
   ]) {
     if (process.env[name] !== undefined) environment[name] = process.env[name]
   }
@@ -85,7 +89,10 @@ export function previewAuthorExec(input: z.infer<typeof authorExecInputSchema>):
   return `${command}  (cwd ${cwd}${input.network ? ', network requested' : ''})`
 }
 
+export type AuthorExecOutputChunk = { stream: 'stdout' | 'stderr'; text: string }
+
 export class PiAuthorExecProjection {
+  readonly #onOutput: ((chunk: AuthorExecOutputChunk) => void) | undefined
   readonly #workspaceRoot: string
   readonly #approve: (request: AuthorExecRequest) => Promise<AuthorExecDecision>
   readonly #timeoutMs: number
@@ -96,7 +103,9 @@ export class PiAuthorExecProjection {
     approve: (request: AuthorExecRequest) => Promise<AuthorExecDecision>
     timeout_ms?: number
     allow_network?: boolean
+    on_output?: (chunk: AuthorExecOutputChunk) => void
   }) {
+    this.#onOutput = options.on_output
     if (!isAbsolute(options.workspace_root)) throw new Error('Pi author exec workspace root must be absolute.')
     this.#workspaceRoot = options.workspace_root
     this.#approve = options.approve
@@ -162,6 +171,7 @@ export class PiAuthorExecProjection {
       shell: input.shell,
       timeoutMs: this.#timeoutMs,
       env: safeAuthorEnvironment(),
+      ...(this.#onOutput ? { onOutput: this.#onOutput } : {}),
     })
     return {
       status: ran.exit_code === 0 ? 'completed' : 'failed',
@@ -181,6 +191,7 @@ function runProcess(input: {
   shell: boolean
   timeoutMs: number
   env: NodeJS.ProcessEnv
+  onOutput?: (chunk: AuthorExecOutputChunk) => void
 }): Promise<{ exit_code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     const child = input.shell
@@ -199,8 +210,11 @@ function runProcess(input: {
       child.kill('SIGKILL')
     }, input.timeoutMs)
     timer.unref()
-    child.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8') })
-    child.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8') })
+    const emitOutput = (stream: 'stdout' | 'stderr', text: string) => {
+      try { input.onOutput?.({ stream, text }) } catch { /* a failing sink must not break the run */ }
+    }
+    child.stdout?.on('data', (chunk: Buffer) => { const text = chunk.toString('utf8'); stdout += text; emitOutput('stdout', text) })
+    child.stderr?.on('data', (chunk: Buffer) => { const text = chunk.toString('utf8'); stderr += text; emitOutput('stderr', text) })
     child.on('close', (code) => {
       clearTimeout(timer)
       resolve({ exit_code: code, stdout: clip(stdout), stderr: clip(stderr) })

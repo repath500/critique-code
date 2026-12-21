@@ -10,6 +10,22 @@ const safePath = z.string().trim().min(1).max(1_024).refine((value) => !value.in
   && !/^[A-Za-z]:[\\/]/.test(value)
   && !value.split(/[\\/]/).includes('..'), 'Expected repository-relative path.')
 
+export type SensitiveSurfaceKind =
+  | 'public_api'
+  | 'dependency'
+  | 'config'
+  | 'workflow'
+  | 'migration'
+  | 'test_deletion'
+  | 'security_boundary'
+
+export type AuthorPlanRiskResolution = {
+  code: 'public_api_change' | 'sensitive_surface' | 'config_change'
+  paths: string[]
+  required_checks: CheckCapabilityId[]
+  resolved_by: 'plan_declaration'
+}
+
 export type AuthorPlanRecord = {
   plan_id: `auplan_${string}`
   workspace_digest: `sha256:${string}`
@@ -25,7 +41,8 @@ export type AuthorPlanRecord = {
     validation_capabilities: CheckCapabilityId[]
   }>
   allowed_surfaces: string[]
-  sensitive_surfaces: Array<'public_api' | 'dependency' | 'config' | 'workflow' | 'migration' | 'test_deletion' | 'security_boundary'>
+  sensitive_surfaces: SensitiveSurfaceKind[]
+  risk_resolutions?: AuthorPlanRiskResolution[]
   justification: string
   status: 'proposed' | 'accepted' | 'stale' | 'replan_required'
   created_at: string
@@ -96,9 +113,79 @@ export function acceptAuthorPlan(input: {
   if (uncoveredExpected.length > 0) {
     throw new Error(`Author plan expected path(s) outside allowed surfaces: ${[...new Set(uncoveredExpected)].join(', ')}`)
   }
+  if (raw.sensitive_surfaces.length > 0 && expectedPaths.some(isBareWildcardPattern)) {
+    throw new Error('Sensitive-surface plans cannot use bare wildcard expected_paths (* or **); declare concrete paths or scoped prefixes.')
+  }
   const createdAt = (input.now ?? (() => new Date()))().toISOString()
   const planId = `auplan_${createHash('sha256').update(JSON.stringify({ ...raw, createdAt: undefined })).digest('hex').slice(0, 24)}` as `auplan_${string}`
-  return { plan_id: planId, ...raw, workspace_digest: input.workspace_digest, status: 'accepted', created_at: createdAt } as AuthorPlanRecord
+  const riskResolutions = buildPlanRiskResolutions(raw)
+  return {
+    plan_id: planId,
+    ...raw,
+    ...(riskResolutions.length > 0 ? { risk_resolutions: riskResolutions } : {}),
+    workspace_digest: input.workspace_digest,
+    status: 'accepted',
+    created_at: createdAt,
+  } as AuthorPlanRecord
+}
+
+function isBareWildcardPattern(pattern: string): boolean {
+  const trimmed = pattern.trim()
+  return trimmed === '*' || trimmed === '**' || trimmed === '**/*'
+}
+
+function isPublicApiPath(path: string): boolean {
+  return /(^|\/)(index|public|api|exports?)\.[^.]+$/i.test(path)
+}
+
+function sensitiveSurfaceKindForPath(path: string): SensitiveSurfaceKind | undefined {
+  if (/(^|\/)(package\.json|pnpm-lock|package-lock|yarn\.lock)(\/|$)/i.test(path)) return 'dependency'
+  if (/(^|\/)\.github\/workflows(\/|$)/i.test(path)) return 'workflow'
+  if (/(^|\/)migrations?(\/|$)/i.test(path)) return 'migration'
+  if (/(^|\/)(tsconfig[^/]*|vite\.config[^/]*|jest\.config[^/]*)/i.test(path)) return 'config'
+  return undefined
+}
+
+function isConfigOrWorkflowPath(path: string): boolean {
+  return /(?:package\.json|tsconfig|vite\.config|jest\.config|\.github\/workflows)/i.test(path)
+}
+
+function plannedSensitiveMatch(
+  plan: Pick<AuthorPlanRecord, 'sensitive_surfaces' | 'requirement_steps'>,
+  kind: SensitiveSurfaceKind,
+  path: string,
+): boolean {
+  if (!plan.sensitive_surfaces.includes(kind)) return false
+  return plan.requirement_steps.some((step) =>
+    step.expected_paths.some((pattern) => !isBareWildcardPattern(pattern) && globMatches(pattern, path)))
+}
+
+function buildPlanRiskResolutions(
+  plan: Pick<AuthorPlanRecord, 'sensitive_surfaces' | 'requirement_steps'>,
+): AuthorPlanRiskResolution[] {
+  const resolutions: AuthorPlanRiskResolution[] = []
+  const expected = [...new Set(plan.requirement_steps.flatMap((step) => step.expected_paths))]
+  const declaredChecks = [...new Set(plan.requirement_steps.flatMap((step) => step.validation_capabilities))]
+  const requiredChecks: CheckCapabilityId[] = declaredChecks.length > 0 ? declaredChecks : ['test.project', 'typecheck.native']
+  const publicApiPaths = expected.filter((path) => isPublicApiPath(path) && plannedSensitiveMatch(plan, 'public_api', path))
+  if (publicApiPaths.length > 0) {
+    resolutions.push({ code: 'public_api_change', paths: publicApiPaths, required_checks: requiredChecks, resolved_by: 'plan_declaration' })
+  }
+  const sensitivePaths = expected.filter((path) => {
+    const kind = sensitiveSurfaceKindForPath(path)
+    return Boolean(kind && plannedSensitiveMatch(plan, kind, path))
+  })
+  if (sensitivePaths.length > 0) {
+    resolutions.push({ code: 'sensitive_surface', paths: sensitivePaths, required_checks: requiredChecks, resolved_by: 'plan_declaration' })
+  }
+  const configPaths = expected.filter((path) => {
+    const kind = sensitiveSurfaceKindForPath(path)
+    return Boolean((kind === 'config' || kind === 'workflow' || kind === 'dependency') && isConfigOrWorkflowPath(path) && plannedSensitiveMatch(plan, kind, path))
+  })
+  if (configPaths.length > 0) {
+    resolutions.push({ code: 'config_change', paths: configPaths, required_checks: requiredChecks, resolved_by: 'plan_declaration' })
+  }
+  return resolutions
 }
 
 function globMatches(pattern: string, path: string): boolean {
@@ -120,23 +207,70 @@ export function assessAuthorPlanMutation(input: {
 }): PlanRiskSignal[] {
   if (!input.plan) return [{ code: 'plan_stale', severity: 'high', paths: [...input.requested_paths], reason: 'No accepted author plan exists for this mutation.', response: 'replan' }]
   const signals: PlanRiskSignal[] = []
-  if (input.plan.workspace_digest !== input.workspace_digest) {
-    signals.push({ code: 'plan_stale', severity: 'high', paths: [...input.requested_paths], reason: 'Accepted plan was created for an older workspace state.', response: 'replan' })
+  if (input.plan.status !== 'accepted' || input.plan.workspace_digest !== input.workspace_digest) {
+    signals.push({
+      code: 'plan_stale',
+      severity: 'high',
+      paths: [...input.requested_paths],
+      reason: input.plan.status !== 'accepted'
+        ? `Author plan status is ${input.plan.status}; re-accept a plan for the live workspace state.`
+        : 'Accepted plan was created for an older workspace state.',
+      response: 'replan',
+    })
   }
   const paths = [...new Set([...(input.actual_paths ?? []), ...input.requested_paths])]
   const allowed = input.plan.allowed_surfaces
   const outside = allowed.length > 0 ? paths.filter((path) => !allowed.some((pattern) => globMatches(pattern, path))) : []
   if (outside.length > 0) signals.push({ code: 'unplanned_path', severity: 'high', paths: outside, reason: 'Mutation is outside the accepted plan surface.', response: 'replan' })
+
   const sensitive = paths.filter((path) => /(^|\/)(package\.json|pnpm-lock|package-lock|yarn\.lock|tsconfig|\.github\/workflows|migrations?)(\/|$)/i.test(path))
-  if (sensitive.length > 0) signals.push({ code: 'sensitive_surface', severity: 'high', paths: sensitive, reason: 'Dependency, configuration, workflow, or migration surface changed.', response: 'replan' })
+  if (sensitive.length > 0) {
+    const unplannedSensitive = sensitive.filter((path) => {
+      const kind = sensitiveSurfaceKindForPath(path)
+      return !kind || !plannedSensitiveMatch(input.plan!, kind, path)
+    })
+    const plannedSensitive = sensitive.filter((path) => !unplannedSensitive.includes(path))
+    if (unplannedSensitive.length > 0) {
+      signals.push({ code: 'sensitive_surface', severity: 'high', paths: unplannedSensitive, reason: 'Dependency, configuration, workflow, or migration surface changed.', response: 'replan' })
+    }
+    if (plannedSensitive.length > 0) {
+      signals.push({ code: 'sensitive_surface', severity: 'medium', paths: plannedSensitive, reason: 'Declared sensitive surface changed; required contract and regression checks must pass before completion.', response: 'observe' })
+    }
+  }
+
   // A touched test is not necessarily a deletion. Only callers that have
   // observed an actual delete (or an explicit delete operation) may raise the
-  // critical test-deletion signal.
+  // critical test-deletion signal. Never downgraded by model declarations.
   const deletedTests = [...new Set(input.deleted_paths ?? [])].filter((path) => /(?:^|\/)(?:test|tests|__tests__|spec)(?:\/|$)|(?:\.test|\.spec)\./i.test(path))
   if (deletedTests.length > 0) signals.push({ code: 'test_deletion', severity: 'critical', paths: deletedTests, reason: 'Test surface changed; deletion/softening requires explicit justification.', response: 'reject' })
   if ((input.added_lines ?? 0) + (input.deleted_lines ?? 0) > 1_000) signals.push({ code: 'large_change', severity: 'medium', paths, reason: 'Large patch requires an explicit scope review.', response: 'replan' })
-  if (paths.some((path) => /(^|\/)(index|public|api|exports?)\.[^.]+$/i.test(path))) signals.push({ code: 'public_api_change', severity: 'high', paths, reason: 'Likely public export/API surface changed; map consumers and run contract/regression checks.', response: 'replan' })
-  if (paths.some((path) => /(?:package\.json|tsconfig|vite\.config|jest\.config|\.github\/workflows)/i.test(path))) signals.push({ code: 'config_change', severity: 'high', paths, reason: 'Configuration/workflow changed outside ordinary implementation.', response: 'replan' })
+
+  const apiPaths = paths.filter(isPublicApiPath)
+  if (apiPaths.length > 0) {
+    const unplannedApi = apiPaths.filter((path) => !plannedSensitiveMatch(input.plan!, 'public_api', path))
+    const plannedApi = apiPaths.filter((path) => !unplannedApi.includes(path))
+    if (unplannedApi.length > 0) {
+      signals.push({ code: 'public_api_change', severity: 'high', paths: unplannedApi, reason: 'Likely public export/API surface changed; map consumers and run contract/regression checks.', response: 'replan' })
+    }
+    if (plannedApi.length > 0) {
+      signals.push({ code: 'public_api_change', severity: 'medium', paths: plannedApi, reason: 'Declared public_api surface; consumer mapping and contract/regression checks are required before completion.', response: 'observe' })
+    }
+  }
+
+  const configPaths = paths.filter(isConfigOrWorkflowPath)
+  if (configPaths.length > 0) {
+    const unplannedConfig = configPaths.filter((path) => {
+      const kind = sensitiveSurfaceKindForPath(path)
+      return !kind || !plannedSensitiveMatch(input.plan!, kind, path)
+    })
+    const plannedConfig = configPaths.filter((path) => !unplannedConfig.includes(path))
+    if (unplannedConfig.length > 0) {
+      signals.push({ code: 'config_change', severity: 'high', paths: unplannedConfig, reason: 'Configuration/workflow changed outside ordinary implementation.', response: 'replan' })
+    }
+    if (plannedConfig.length > 0) {
+      signals.push({ code: 'config_change', severity: 'medium', paths: plannedConfig, reason: 'Declared configuration/workflow surface; project regression checks are required before completion.', response: 'observe' })
+    }
+  }
   return signals
 }
 

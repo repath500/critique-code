@@ -6,6 +6,7 @@ import type {
 
 import type { AuthorRepositoryContext } from './repository-context.ts'
 import type { AuthorPlanRecord } from './plan-controller.ts'
+import { clipUtf8 } from './text-bounds.ts'
 
 export type AuthorKnownFact = {
   fact: string
@@ -56,6 +57,8 @@ export type CritiqueAuthorContext = {
     inconclusive: string[]
   }
   failed_attempts: AuthorFailedAttempt[]
+  /** Historical failed attempts from prior workspace digests, kept as non-evidence hints so the author does not repeat dead ends. */
+  historical_failed_attempts?: AuthorFailedAttempt[]
   known_facts: AuthorKnownFact[]
   limitations: string[]
 }
@@ -64,6 +67,7 @@ export function buildAuthorContext(input: {
   session: AuthorSessionRecord
   repository: AuthorRepositoryContext
   objective?: string
+  invariants?: readonly string[]
   plan?: AuthorPlanRecord
   diff_summary?: CritiqueAuthorContext['diff_summary']
   regression_state?: Partial<CritiqueAuthorContext['regression_state']>
@@ -80,6 +84,7 @@ export function buildAuthorContext(input: {
   }))
   const facts = (input.known_facts ?? []).filter((fact) => fact.workspace_digest === digest)
   const failedAttempts = (input.failed_attempts ?? []).filter((attempt) => attempt.workspace_digest === digest).slice(-20)
+  const historicalFailedAttempts = (input.failed_attempts ?? []).filter((attempt) => attempt.workspace_digest !== digest).slice(-8)
   return {
     schema_version: 'critique.author-context.v1',
     task: session.task,
@@ -92,7 +97,7 @@ export function buildAuthorContext(input: {
       status: requirement.status,
       ...(requirement.failure ? { failure: requirement.failure } : {}),
     })),
-    invariants: [...new Set(input.session.task.constraints)],
+    invariants: [...new Set([...(input.invariants ?? []), ...input.session.task.constraints])].filter(Boolean),
     ...(input.plan ? { plan: input.plan } : {}),
     repository: input.repository,
     changed_paths: [...session.changed_paths].sort(),
@@ -105,6 +110,7 @@ export function buildAuthorContext(input: {
       inconclusive: [...(input.regression_state?.inconclusive ?? [])],
     },
     failed_attempts: failedAttempts,
+    ...(historicalFailedAttempts.length > 0 ? { historical_failed_attempts: historicalFailedAttempts } : {}),
     known_facts: facts.slice(-40),
     limitations: [...new Set([
       ...input.repository.limitations,
@@ -117,33 +123,96 @@ function lineForFact(fact: AuthorKnownFact): string {
   return `- ${fact.fact} [${fact.provenance}; ${fact.source_ids.join(', ') || 'controller'}]`
 }
 
-/** Stable, bounded rendering for a fresh Pi phase session. */
+/** Stable, priority-ordered, UTF-8 byte-safe rendering for a fresh Pi phase session. */
 export function renderAuthorContext(context: CritiqueAuthorContext, maxBytes = 32_000): string {
-  const lines = [
-    'Critique author context packet (controller truth; prior transcript omitted)',
-    `PHASE: ${context.phase}`,
-    `OBJECTIVE: ${context.objective}`,
-    `WORKSPACE_DIGEST: ${context.workspace_digest}`,
-    `CHANGED_PATHS: ${context.changed_paths.join(', ') || '(none observed by controller)'}`,
-    'REQUIREMENTS:',
-    ...context.requirements.map((item) => `- ${item.id} [${item.status}] ${item.description}${item.failure ? ` — ${item.failure}` : ''}`),
-    context.invariants.length > 0 ? 'INVARIANTS:\n' + context.invariants.map((item) => `- ${item}`).join('\n') : undefined,
-    context.plan ? `PLAN: ${context.plan.plan_id} (${context.plan.status}); allowed surfaces: ${context.plan.allowed_surfaces.join(', ') || 'none'}` : 'PLAN: none accepted',
-    `DIFF: ${context.diff_summary.files} files${context.diff_summary.additions === undefined ? '' : `, +${context.diff_summary.additions}/-${context.diff_summary.deletions ?? 0}`}`,
-    'VALIDATION:',
-    ...context.validation_state.map((item) => `- ${item.requirement_id} [${item.status}] checks=${item.check_ids.join(', ') || 'none'}${item.workspace_digest ? ` @ ${item.workspace_digest}` : ''}`),
-    `REGRESSIONS: introduced=${context.regression_state.introduced.join(', ') || 'none'}; worsened=${context.regression_state.worsened.join(', ') || 'none'}; pre-existing=${context.regression_state.pre_existing.join(', ') || 'none'}; inconclusive=${context.regression_state.inconclusive.join(', ') || 'none'}`,
-    context.failed_attempts.length > 0 ? 'FAILED ATTEMPTS:\n' + context.failed_attempts.map((attempt) => `- ${attempt.attempt_id}: ${attempt.reason} (${attempt.changed_paths.join(', ') || 'no paths'})`).join('\n') : undefined,
-    context.known_facts.length > 0 ? 'KNOWN FACTS:\n' + context.known_facts.map(lineForFact).join('\n') : 'KNOWN FACTS: none retained for this workspace state',
-    context.repository.symbols.length > 0 ? `RELEVANT SYMBOLS: ${context.repository.symbols.slice(0, 30).map((item) => `${item.name}@${item.path}:${item.start_line}`).join(', ')}` : 'RELEVANT SYMBOLS: none identified; inspect with bounded tools',
-    context.repository.relevant_tests.length > 0 ? `RELEVANT TESTS: ${context.repository.relevant_tests.slice(0, 30).map((item) => item.path).join(', ')}` : 'RELEVANT TESTS: none identified',
-    context.limitations.length > 0 ? `LIMITATIONS: ${context.limitations.join(' | ')}` : undefined,
-    'Use the phase tools to make decisions. A model statement or quiet review cannot satisfy a requirement without controller evidence.',
-  ].filter((line): line is string => Boolean(line))
-  let output = lines.join('\n')
-  if (Buffer.byteLength(output) <= maxBytes) return output
-  const required = lines.slice(0, 13).join('\n')
+  const sections: Array<{ priority: number; text: string }> = [
+    {
+      priority: 1,
+      text: [
+        'Critique author context packet (controller truth; prior transcript omitted)',
+        `PHASE: ${context.phase}`,
+        `OBJECTIVE: ${context.objective}`,
+        `WORKSPACE_DIGEST: ${context.workspace_digest}`,
+        `CHANGED_PATHS: ${context.changed_paths.join(', ') || '(none observed by controller)'}`,
+      ].join('\n'),
+    },
+    {
+      priority: 2,
+      text: [
+        'REQUIREMENTS:',
+        ...context.requirements.map((item) => `- ${item.id} [${item.status}] ${item.description}${item.failure ? ` — ${item.failure}` : ''}`),
+      ].join('\n'),
+    },
+    ...(context.invariants.length > 0 ? [{
+      priority: 3,
+      text: `INVARIANTS:\n${context.invariants.map((item) => `- ${item}`).join('\n')}`,
+    }] : []),
+    {
+      priority: 4,
+      text: [
+        context.plan ? `PLAN: ${context.plan.plan_id} (${context.plan.status}); allowed surfaces: ${context.plan.allowed_surfaces.join(', ') || 'none'}` : 'PLAN: none accepted',
+        `DIFF: ${context.diff_summary.files} files${context.diff_summary.additions === undefined ? '' : `, +${context.diff_summary.additions}/-${context.diff_summary.deletions ?? 0}`}`,
+        `REGRESSIONS: introduced=${context.regression_state.introduced.join(', ') || 'none'}; worsened=${context.regression_state.worsened.join(', ') || 'none'}; pre-existing=${context.regression_state.pre_existing.join(', ') || 'none'}; inconclusive=${context.regression_state.inconclusive.join(', ') || 'none'}`,
+      ].join('\n'),
+    },
+    ...(context.failed_attempts.length > 0 ? [{
+      priority: 5,
+      text: `FAILED ATTEMPTS:\n${context.failed_attempts.map((attempt) => `- ${attempt.attempt_id}: ${attempt.reason} (${attempt.changed_paths.join(', ') || 'no paths'})`).join('\n')}`,
+    }] : []),
+    ...(context.historical_failed_attempts?.length ? [{
+      priority: 6,
+      text: `HISTORICAL FAILED ATTEMPTS (prior workspace digests; hints only, not current evidence):\n${context.historical_failed_attempts.map((attempt) => `- ${attempt.attempt_id} @ ${attempt.workspace_digest.slice(0, 19)}: ${attempt.reason} (${attempt.changed_paths.join(', ') || 'no paths'})`).join('\n')}`,
+    }] : []),
+    {
+      priority: 7,
+      text: [
+        'VALIDATION:',
+        ...context.validation_state.map((item) => `- ${item.requirement_id} [${item.status}] checks=${item.check_ids.join(', ') || 'none'}${item.workspace_digest ? ` @ ${item.workspace_digest}` : ''}`),
+      ].join('\n'),
+    },
+    ...(context.limitations.length > 0 ? [{
+      priority: 8,
+      text: `LIMITATIONS: ${context.limitations.join(' | ')}`,
+    }] : []),
+    {
+      priority: 9,
+      text: context.known_facts.length > 0
+        ? `KNOWN FACTS:\n${context.known_facts.map(lineForFact).join('\n')}`
+        : 'KNOWN FACTS: none retained for this workspace state',
+    },
+    {
+      priority: 10,
+      text: [
+        context.repository.symbols.length > 0 ? `RELEVANT SYMBOLS: ${context.repository.symbols.slice(0, 30).map((item) => `${item.name}@${item.path}:${item.start_line}`).join(', ')}` : 'RELEVANT SYMBOLS: none identified; inspect with bounded tools',
+        context.repository.relevant_tests.length > 0 ? `RELEVANT TESTS: ${context.repository.relevant_tests.slice(0, 30).map((item) => item.path).join(', ')}` : 'RELEVANT TESTS: none identified',
+        'Use the phase tools to make decisions. A model statement or quiet review cannot satisfy a requirement without controller evidence.',
+      ].join('\n'),
+    },
+  ]
+
+  const full = sections.map((section) => section.text).join('\n')
+  if (Buffer.byteLength(full, 'utf8') <= maxBytes) return full
+
   const tail = '\n[context clipped; omitted low-ranked repository facts]\n'
-  output = required.slice(0, Math.max(0, maxBytes - Buffer.byteLength(tail))) + tail
-  return output
+  const tailBytes = Buffer.byteLength(tail, 'utf8')
+  const budget = Math.max(0, maxBytes - tailBytes)
+  const retained: string[] = []
+  let used = 0
+  for (const section of sections) {
+    const separator = retained.length > 0 ? '\n' : ''
+    const needed = Buffer.byteLength(`${separator}${section.text}`, 'utf8')
+    if (used + needed <= budget) {
+      retained.push(section.text)
+      used += needed
+      continue
+    }
+    // Always preserve at least a clipped slice of the top-priority header/requirements.
+    if (retained.length === 0 && budget > 0) {
+      retained.push(clipUtf8(section.text, budget))
+      used = Buffer.byteLength(retained[0]!, 'utf8')
+    }
+    break
+  }
+  const combined = `${retained.join('\n')}${tail}`
+  return Buffer.byteLength(combined, 'utf8') <= maxBytes ? combined : clipUtf8(combined, maxBytes)
 }

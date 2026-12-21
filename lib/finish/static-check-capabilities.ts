@@ -27,13 +27,29 @@ export type InstalledStaticAnalysisTool = InstalledCheckTool & {
   database_dependency?: CheckExecutionDependency
 }
 
+/** CodeQL runs through the critique-managed two-step wrapper script. */
+export type InstalledCodeqlTool = InstalledCheckTool & {
+  /** Absolute path to the real `codeql` binary the wrapper invokes. */
+  binary: string
+}
+
 export type StaticCheckToolset = {
   ripgrep?: InstalledCheckTool
   ast_grep?: InstalledCheckTool
   gitleaks?: InstalledCheckTool
   shellcheck?: InstalledCheckTool
+  codeql?: InstalledCodeqlTool
   semgrep?: InstalledStaticAnalysisTool
+  /** Semgrep-compatible fork; used for scan.static only when semgrep is absent. */
+  opengrep?: InstalledStaticAnalysisTool
   osv_scanner?: InstalledStaticAnalysisTool
+}
+
+const AST_GREP_RULE_PATH = /^\.?[A-Za-z0-9][A-Za-z0-9._/-]*\.ya?ml$/
+
+/** Agent-supplied ast-grep rule files must be workspace-relative YAML paths. */
+export function isAstGrepRulePath(query: string): boolean {
+  return AST_GREP_RULE_PATH.test(query) && !query.split('/').includes('..')
 }
 
 const SHELL_SCRIPT_EXTENSION = /\.(?:sh|bash|ksh|zsh)$/i
@@ -59,6 +75,16 @@ const STATIC_ANALYSIS_RESOURCES: CheckResourceEnvelope = {
   process_limit: 64,
   open_file_limit: 2_048,
   output_bytes: 32 * 1024 * 1024,
+  artifact_bytes: 0,
+}
+
+const CODEQL_RESOURCES: CheckResourceEnvelope = {
+  wall_timeout_ms: 30 * 60_000,
+  cpu_time_ms: 25 * 60_000,
+  memory_mb: 4_096,
+  process_limit: 128,
+  open_file_limit: 4_096,
+  output_bytes: 64 * 1024 * 1024,
   artifact_bytes: 0,
 }
 
@@ -168,6 +194,18 @@ export function staticCheckCapabilityDefinitions(toolset: StaticCheckToolset): C
       buildArguments(request, context) {
         const query = requireQuery(request.target.query, request.capability)
         const paths = request.target.paths.length > 0 ? projectRelativePaths(request.target.paths, context.project_cwd) : ['.']
+        // scan: the query names an agent-supplied structural rule file in
+        // the workspace (digest-bound by the tree state), run via
+        // `ast-grep scan`. query: the query is a structural pattern.
+        if (request.operation === 'scan') {
+          if (!isAstGrepRulePath(query)) {
+            throw new Error('ast-grep scan requires a workspace-relative .yml/.yaml rule file path as its query.')
+          }
+          return {
+            args: ['scan', '--rule', query, '--json', '--', ...paths],
+            relevant_paths: request.target.paths,
+          }
+        }
         return {
           args: ['run', '--pattern', query, '--json', '--', ...paths],
           relevant_paths: request.target.paths,
@@ -258,6 +296,73 @@ export function staticCheckCapabilityDefinitions(toolset: StaticCheckToolset): C
             'scan', '--config', rules.path, '--sarif', '--metrics', 'off', '--disable-version-check',
             '--jobs', '1', '--max-memory', '1536', '--max-target-bytes', '1000000', '--error', '--', ...paths,
           ],
+          relevant_paths: request.target.paths,
+        }
+      },
+    })
+  }
+  if (toolset.opengrep && !toolset.semgrep) {
+    // OpenGrep, the Semgrep-compatible fork, fills the same scan.static slot
+    // (SARIF parser, digest-bound rules dependency) when Semgrep itself is
+    // not installed. Only Critique's own rules directory may be supplied
+    // as the dependency; registry rules are never bundled or fetched.
+    const tool = normalizedTool(toolset.opengrep)
+    const rules = toolset.opengrep.policy_dependency
+    if (rules.kind !== 'rules') throw new Error('OpenGrep requires a digest-bound rules dependency.')
+    definitions.push({
+      capability: 'scan.static',
+      operations: ['scan'],
+      executable: tool.executable,
+      tool: tool.provenance,
+      dependencies: [rules],
+      resources: STATIC_ANALYSIS_RESOURCES,
+      network: { mode: 'disabled', allowed_hosts: [] },
+      writes: { mode: 'none', allowed_paths: [] },
+      parser: 'sarif.v2.1.0',
+      evidence_policy: 'static-observation.v1',
+      proof_semantics: 'diagnostic_findings',
+      selection_source: tool.provenance.source === 'repository_pinned' ? 'repository_tool' : 'critique_managed',
+      buildArguments(request, context) {
+        const paths = request.target.paths.length > 0 ? projectRelativePaths(request.target.paths, context.project_cwd) : ['.']
+        return {
+          args: [
+            'scan', '--config', rules.path, '--sarif', '--metrics', 'off', '--disable-version-check',
+            '--jobs', '1', '--max-memory', '1536', '--max-target-bytes', '1000000', '--error', '--', ...paths,
+          ],
+          relevant_paths: request.target.paths,
+        }
+      },
+    })
+  }
+  if (toolset.codeql) {
+    // CodeQL needs database-create + analyze; the executable is the
+    // digest-bound critique-managed wrapper (lib/finish/codeql/codeql-scan.sh)
+    // which streams SARIF to stdout for the sarif parser. Licence gating
+    // (public repo or declared GHAS) and the deep-profile gate live in
+    // lib/finish/codeql/codeql-runner.ts at the call site; this definition
+    // only exists when a managed CodeQL toolset was supplied.
+    const tool = normalizedTool(toolset.codeql)
+    if (!toolset.codeql.binary.startsWith('/')) throw new Error('CodeQL requires an absolute binary path.')
+    const binary = toolset.codeql.binary
+    definitions.push({
+      capability: 'scan.codeql',
+      operations: ['scan'],
+      executable: tool.executable,
+      tool: tool.provenance,
+      resources: CODEQL_RESOURCES,
+      network: { mode: 'disabled', allowed_hosts: [] },
+      writes: { mode: 'temporary_only', allowed_paths: [] },
+      parser: 'sarif.v2.1.0',
+      evidence_policy: 'static-observation.v1',
+      proof_semantics: 'diagnostic_findings',
+      selection_source: tool.provenance.source === 'repository_pinned' ? 'repository_tool' : 'critique_managed',
+      buildArguments(request, context) {
+        const language = request.target.query?.trim()
+        if (!language || !/^[a-z][a-z0-9-]*$/.test(language)) {
+          throw new Error('scan.codeql requires a single CodeQL language id as its query (e.g. javascript, python, go).')
+        }
+        return {
+          args: [binary, language, context.project_cwd === '.' ? '.' : context.project_cwd],
           relevant_paths: request.target.paths,
         }
       },

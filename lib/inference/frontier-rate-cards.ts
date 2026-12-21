@@ -1,6 +1,5 @@
 export const FRONTIER_RATE_CARDS = {
-  'openai/gpt-6-astra': { inputUsdPerMtok: 5, outputUsdPerMtok: 50 },
-  'anthropic/claude-fable-5.1': { inputUsdPerMtok: 10, outputUsdPerMtok: 50 },
+  'anthropic/claude-fable-5.2': { inputUsdPerMtok: 8, outputUsdPerMtok: 40 },
 } as const
 
 export function getFrontierRateCard(modelId: string | null | undefined) {

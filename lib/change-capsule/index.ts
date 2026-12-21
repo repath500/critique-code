@@ -79,7 +79,23 @@ export type BuildWorkingTreeCapsuleOptions = {
   maxUntrackedFiles?: number
   includeWorkspaceArchive?: boolean
   maxWorkspaceArchiveBytes?: number
+  /** Diff only the staged index against baseRef; unstaged edits and untracked files are ignored. */
+  stagedOnly?: boolean
+  /**
+   * Review committed history instead of the working tree: diff baseRef..headRef
+   * straight from git objects. Works on a completely clean working tree.
+   */
+  headRef?: string
+  /** Use merge-base semantics (baseRef...headRef). Defaults to true when headRef is set. */
+  mergeBase?: boolean
+  /** Optional pathspec filter (files or directories relative to the repository root). */
+  paths?: string[]
 }
+
+export type ReviewTarget =
+  | { mode: 'working_tree'; baseRef: string }
+  | { mode: 'branch_range'; baseRef: string; headRef: string; defaultBranch: string }
+  | { mode: 'clean' }
 
 const digestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/)
 const repositoryPathSchema = z.string().min(1).max(2_000).refine(
@@ -256,6 +272,9 @@ async function git(repositoryRoot: string, args: string[], allowFailure = false,
       cwd: repositoryRoot,
       encoding: 'utf8',
       maxBuffer: 8 * 1024 * 1024,
+      // Capsule git is local and read-mostly: never prompt, never hang.
+      timeout: 5 * 60_000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
     })
     return preserveOutput ? stdout : stdout.trimEnd()
   } catch (error) {
@@ -276,6 +295,91 @@ function parseNullSeparated(input: string): string[] {
   return input.split('\0').filter(Boolean)
 }
 
+function normalizePathspec(repositoryRoot: string, paths: string[] | undefined): string[] {
+  if (!paths?.length) return []
+  return [...new Set(paths.map((path) => path.trim()).filter(Boolean).map((path) => {
+    const resolved = resolve(repositoryRoot, path)
+    const withinRoot = relative(repositoryRoot, resolved)
+    if (withinRoot === '') return '.'
+    if (withinRoot.startsWith(`..${sep}`) || withinRoot === '..' || isAbsolute(withinRoot)) {
+      throw new ChangeCapsuleError(`Unsafe repository path: ${path}`, 'invalid_path')
+    }
+    return withinRoot.split(sep).join('/')
+  }))]
+}
+
+async function resolveDefaultBranch(repositoryRoot: string): Promise<string | null> {
+  const originHead = await git(repositoryRoot, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], true)
+  if (originHead) return originHead
+  for (const candidate of ['origin/main', 'origin/master', 'main', 'master']) {
+    if (await git(repositoryRoot, ['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`], true)) return candidate
+  }
+  return null
+}
+
+/**
+ * Pick the most useful review target when the user names none: the working
+ * tree when it has changes, otherwise the commits this branch adds on top of
+ * the default branch.
+ */
+export async function inferDefaultReviewTarget(repositoryRoot: string): Promise<ReviewTarget> {
+  const root = await findRepositoryRoot(repositoryRoot)
+  const status = await git(root, ['status', '--porcelain', '--untracked-files=normal'], true)
+  if (status.trim()) return { mode: 'working_tree', baseRef: 'HEAD' }
+  const defaultBranch = await resolveDefaultBranch(root)
+  if (!defaultBranch) return { mode: 'clean' }
+  const ahead = Number(await git(root, ['rev-list', '--count', `${defaultBranch}..HEAD`], true))
+  if (!Number.isFinite(ahead) || ahead <= 0) return { mode: 'clean' }
+  const mergeBase = await git(root, ['merge-base', defaultBranch, 'HEAD'], true)
+  if (!mergeBase) return { mode: 'clean' }
+  return { mode: 'branch_range', baseRef: mergeBase, headRef: 'HEAD', defaultBranch }
+}
+
+const GENERIC_BRANCHES = new Set(['main', 'master', 'develop', 'dev', 'trunk', 'HEAD'])
+
+function humanizeBranch(branch: string): string {
+  return branch
+    .replace(/^(?:feature|feat|fix|bugfix|hotfix|chore|refactor|users?\/[^/]+)\//i, '')
+    .replace(/^[A-Z]+-\d+[-_]?/, '')
+    .replace(/[-_/]+/g, ' ')
+    .trim()
+}
+
+/**
+ * Derive a short fallback intent from commit subjects, the branch name and the
+ * changed paths. Used when `critique review` runs without intent text.
+ */
+export async function inferReviewIntent(repositoryRoot: string, capsule: Pick<ChangeCapsule, 'base_sha' | 'candidate_sha' | 'changed_paths' | 'repository'>): Promise<string> {
+  const root = await findRepositoryRoot(repositoryRoot)
+  const subjects = capsule.base_sha && capsule.candidate_sha && capsule.base_sha !== capsule.candidate_sha
+    ? (await git(root, ['log', '--format=%s', '--no-merges', '-n', '5', `${capsule.base_sha}..${capsule.candidate_sha}`], true))
+        .split('\n').map((line) => line.trim()).filter(Boolean)
+    : []
+  const branch = capsule.repository.branch && !GENERIC_BRANCHES.has(capsule.repository.branch)
+    ? humanizeBranch(capsule.repository.branch)
+    : ''
+  const paths = capsule.changed_paths
+  const allAreas = [...new Set(paths.map((path) => {
+    const parts = path.split('/')
+    return parts.length > 2 ? parts.slice(0, 2).join('/') : parts.length === 2 ? parts[0]! : path
+  }))]
+  const areas = allAreas.slice(0, 3)
+  const scope = paths.length === 0
+    ? 'the current change'
+    : paths.length === 1
+      ? paths[0]!
+      : `${paths.length} files in ${areas.join(', ')}${allAreas.length > areas.length ? ' and more' : ''}`
+  const goal = subjects.length
+    ? subjects.slice(0, 3).join('; ')
+    : branch
+      ? branch
+      : ''
+  const intent = goal
+    ? `Independently review the change "${goal}" (${scope}) for correctness regressions, broken callers, and missing tests.`
+    : `Independently review the change to ${scope} for correctness regressions, broken callers, and missing tests.`
+  return intent.length > 1_000 ? `${intent.slice(0, 997)}...` : intent
+}
+
 export async function buildWorkingTreeCapsule(
   options: BuildWorkingTreeCapsuleOptions = {},
 ): Promise<ChangeCapsule> {
@@ -286,14 +390,30 @@ export async function buildWorkingTreeCapsule(
   const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES
   const maxUntrackedFiles = options.maxUntrackedFiles ?? DEFAULT_MAX_UNTRACKED_FILES
 
+  const headRef = options.headRef?.trim() || undefined
+  const pathspec = normalizePathspec(repositoryRoot, options.paths)
+  // A committed range is materialized as "checkout base, apply patch", so the
+  // effective base must be the merge base when merge-base semantics are used.
+  const effectiveBaseRef = headRef && (options.mergeBase ?? true)
+    ? (await git(repositoryRoot, ['merge-base', baseRef, headRef], true)) || baseRef
+    : baseRef
+  const diffTarget = headRef
+    ? [effectiveBaseRef, headRef]
+    : options.stagedOnly
+      ? ['--cached', baseRef]
+      : [baseRef]
+  const includeUntracked = !headRef && !options.stagedOnly
+
   const [baseSha, candidateSha, remote, branch, rawPatch, trackedPathsRaw, untrackedPathsRaw] = await Promise.all([
-    git(repositoryRoot, ['rev-parse', `${baseRef}^{commit}`]),
-    git(repositoryRoot, ['rev-parse', 'HEAD']),
+    git(repositoryRoot, ['rev-parse', `${effectiveBaseRef}^{commit}`]),
+    git(repositoryRoot, ['rev-parse', `${headRef ?? 'HEAD'}^{commit}`]),
     git(repositoryRoot, ['remote', 'get-url', 'origin'], true),
     git(repositoryRoot, ['branch', '--show-current'], true),
-    git(repositoryRoot, ['diff', '--binary', '--no-ext-diff', baseRef, '--'], false, true),
-    git(repositoryRoot, ['diff', '--name-only', '-z', '--no-ext-diff', baseRef, '--']),
-    git(repositoryRoot, ['ls-files', '--others', '--exclude-standard', '-z']),
+    git(repositoryRoot, ['diff', '--binary', '--no-ext-diff', ...diffTarget, '--', ...pathspec], false, true),
+    git(repositoryRoot, ['diff', '--name-only', '-z', '--no-ext-diff', ...diffTarget, '--', ...pathspec]),
+    includeUntracked
+      ? git(repositoryRoot, ['ls-files', '--others', '--exclude-standard', '-z', '--', ...pathspec])
+      : Promise.resolve(''),
   ])
 
   if (Buffer.byteLength(rawPatch) > maxPatchBytes) {
@@ -366,7 +486,7 @@ export async function buildWorkingTreeCapsule(
       remote: remote || null,
       branch: branch || null,
     },
-    base_ref: baseRef,
+    base_ref: headRef ? effectiveBaseRef : baseRef,
     base_sha: baseSha,
     candidate_sha: candidateSha,
     patch: patchRedaction.text,

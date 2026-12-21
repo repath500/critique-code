@@ -1,13 +1,44 @@
-import { randomInt } from 'node:crypto'
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { networkInterfaces } from 'node:os'
 import { spawn, type ChildProcess } from 'node:child_process'
+
+import { renderTerminalQr } from './critique-code-remote-qr.ts'
 
 export const CRITIQUE_CODE_WEB_ACCESS = ['loopback', 'pair'] as const
 export type CritiqueCodeWebAccess = (typeof CRITIQUE_CODE_WEB_ACCESS)[number]
 
+export const PAIRING_TTL_MS = 5 * 60_000
+export const PAIRING_DEVICE_TTL_MS = 12 * 60 * 60_000
+
 export type CritiqueCodePairing = {
   pin: string
   pin_display: string
+  expires_at?: string
+}
+
+export type CritiqueCodePairingRateLimiter = {
+  check(key: string, nowMs?: number): { allowed: true } | { allowed: false; retryAfterMs: number }
+  recordFailure(key: string, nowMs?: number): void
+  clear(key: string): void
+}
+
+export type CritiqueCodePairedDevice = {
+  deviceId: string
+  label: string
+  tokenHash: string
+  createdAt: string
+  expiresAt: string
+  revokedAt?: string
+}
+
+export type CritiqueCodePairingExchangeStore = {
+  createInvitation(options?: { ttlMs?: number; now?: Date }): { code: string; expiresAt: string }
+  redeemInvitation(code: string, options?: { label?: string; deviceTtlMs?: number; now?: Date }):
+    | { ok: true; deviceId: string; deviceToken: string; expiresAt: string }
+    | { ok: false; status: number; error: string }
+  verifyToken(token: string, now?: Date): CritiqueCodePairedDevice | null
+  revokeDevice(deviceId: string, now?: Date): boolean
+  listDevices(): Array<Omit<CritiqueCodePairedDevice, 'tokenHash'>>
 }
 
 export type CritiqueCodeLanAddress = {
@@ -39,18 +70,147 @@ export function assertWebBindHost(host: string | undefined, access: CritiqueCode
   }
 }
 
-export function createPairingSecret(random = randomInt): CritiqueCodePairing {
+export function createPairingSecret(
+  random: (min: number, max: number) => number = randomInt,
+  now: Date = new Date(),
+  ttlMs: number = PAIRING_TTL_MS,
+): CritiqueCodePairing {
   const pin = String(random(100_000, 1_000_000))
   return {
     pin,
     pin_display: `${pin.slice(0, 3)} ${pin.slice(3)}`,
+    expires_at: new Date(now.getTime() + ttlMs).toISOString(),
   }
+}
+
+export function isPairingExpired(pairing: Pick<CritiqueCodePairing, 'expires_at'>, now: Date = new Date()): boolean {
+  if (!pairing.expires_at) return false
+  const expiresMs = Date.parse(pairing.expires_at)
+  return Number.isFinite(expiresMs) && expiresMs <= now.getTime()
 }
 
 export function pinsMatch(expected: string, submitted: string): boolean {
   const left = expected.replace(/\D/g, '')
   const right = submitted.replace(/\D/g, '')
-  return left.length === 6 && left === right
+  if (left.length !== 6 || right.length !== 6) return false
+  return timingSafeEqual(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8'))
+}
+
+export function createPairingRateLimiter(options: {
+  maxAttempts?: number
+  windowMs?: number
+  lockoutMs?: number
+} = {}): CritiqueCodePairingRateLimiter {
+  const maxAttempts = options.maxAttempts ?? 5
+  const windowMs = options.windowMs ?? 60_000
+  const lockoutMs = options.lockoutMs ?? 5 * 60_000
+  const entries = new Map<string, { failures: number[]; lockedUntil: number }>()
+
+  const prune = (key: string, nowMs: number) => {
+    const entry = entries.get(key)
+    if (!entry) return undefined
+    entry.failures = entry.failures.filter((ts) => nowMs - ts < windowMs)
+    if (entry.failures.length === 0 && entry.lockedUntil <= nowMs) {
+      entries.delete(key)
+      return undefined
+    }
+    return entry
+  }
+
+  return {
+    check(key, nowMs = Date.now()) {
+      const entry = prune(key, nowMs)
+      if (!entry) return { allowed: true }
+      if (entry.lockedUntil > nowMs) {
+        return { allowed: false, retryAfterMs: entry.lockedUntil - nowMs }
+      }
+      return { allowed: true }
+    },
+    recordFailure(key, nowMs = Date.now()) {
+      const entry = prune(key, nowMs) ?? { failures: [], lockedUntil: 0 }
+      entry.failures.push(nowMs)
+      if (entry.failures.length >= maxAttempts) {
+        entry.lockedUntil = nowMs + lockoutMs
+      }
+      entries.set(key, entry)
+    },
+    clear(key) {
+      entries.delete(key)
+    },
+  }
+}
+
+export function createPairingExchangeStore(): CritiqueCodePairingExchangeStore {
+  const invitations = new Map<string, { codeHash: string; expiresAtMs: number; used: boolean }>()
+  const devices = new Map<string, CritiqueCodePairedDevice>()
+  const tokenIndex = new Map<string, string>()
+
+  const hash = (value: string) => createHash('sha256').update(value).digest('hex')
+
+  return {
+    createInvitation(options = {}) {
+      const now = options.now ?? new Date()
+      const ttlMs = Math.min(options.ttlMs ?? PAIRING_TTL_MS, PAIRING_TTL_MS)
+      const code = randomBytes(18).toString('base64url')
+      const codeHash = hash(code)
+      const expiresAtMs = now.getTime() + ttlMs
+      invitations.set(codeHash, { codeHash, expiresAtMs, used: false })
+      return { code, expiresAt: new Date(expiresAtMs).toISOString() }
+    },
+    redeemInvitation(code, options = {}) {
+      const now = options.now ?? new Date()
+      const trimmed = code.trim()
+      if (!trimmed) return { ok: false, status: 400, error: 'Invitation code required.' }
+      const codeHash = hash(trimmed)
+      const invite = invitations.get(codeHash)
+      if (!invite || invite.used) {
+        return { ok: false, status: 404, error: 'Invitation is invalid or was already used.' }
+      }
+      if (invite.expiresAtMs <= now.getTime()) {
+        invitations.delete(codeHash)
+        return { ok: false, status: 410, error: 'Invitation has expired.' }
+      }
+      invite.used = true
+      invitations.delete(codeHash)
+      const deviceId = `dev_${randomBytes(8).toString('hex')}`
+      const deviceToken = `ccp_${randomBytes(24).toString('base64url')}`
+      const tokenHash = hash(deviceToken)
+      const expiresAt = new Date(now.getTime() + (options.deviceTtlMs ?? PAIRING_DEVICE_TTL_MS)).toISOString()
+      const device: CritiqueCodePairedDevice = {
+        deviceId,
+        label: options.label?.trim().slice(0, 80) || 'Paired device',
+        tokenHash,
+        createdAt: now.toISOString(),
+        expiresAt,
+      }
+      devices.set(deviceId, device)
+      tokenIndex.set(tokenHash, deviceId)
+      return { ok: true, deviceId, deviceToken, expiresAt }
+    },
+    verifyToken(token, now = new Date()) {
+      if (!token) return null
+      const tokenHash = hash(token)
+      const deviceId = tokenIndex.get(tokenHash)
+      if (!deviceId) return null
+      const device = devices.get(deviceId)
+      if (!device || device.revokedAt) return null
+      const storedBuf = Buffer.from(device.tokenHash, 'hex')
+      const givenBuf = Buffer.from(tokenHash, 'hex')
+      if (storedBuf.length !== givenBuf.length || !timingSafeEqual(storedBuf, givenBuf)) return null
+      if (Date.parse(device.expiresAt) <= now.getTime()) return null
+      return { ...device }
+    },
+    revokeDevice(deviceId, now = new Date()) {
+      const device = devices.get(deviceId)
+      if (!device || device.revokedAt) return false
+      device.revokedAt = now.toISOString()
+      tokenIndex.delete(device.tokenHash)
+      return true
+    },
+    listDevices() {
+      return [...devices.values()].map(({ tokenHash: _omit, ...rest }) => ({ ...rest }))
+    },
+  }
 }
 
 export function listLanAddresses(
@@ -112,18 +272,26 @@ export function formatRemoteBanner(input: {
   urls: { loopback: string; lan: string[]; tunnel?: string }
   cloud_url?: string
   portals?: readonly string[]
+  qr?: boolean
 }): string {
   const lines = [`CritiqueCode Remote · ${input.repository_name}`]
   if (input.cloud_url) {
     lines.push(
       '● Connected to Critique Remote',
-      'Open from any device:',
+      'Open from your phone or any browser:',
       `  ${input.cloud_url}`,
       'Repository and commands remain on this laptop.',
       'Closing CritiqueCode disconnects remote access.',
     )
   } else {
     lines.push('This laptop is the agent. Phone and portals are remotes.')
+  }
+  const scanUrl = input.cloud_url ?? input.urls.tunnel ?? input.urls.lan[0]
+  if (input.qr !== false && scanUrl) {
+    const qr = renderTerminalQr(scanUrl, { quietZone: 2, invert: true })
+    if (qr) {
+      lines.push('Scan with your phone camera:', qr)
+    }
   }
   lines.push(`Local:\n  ${input.urls.loopback}`)
   if (input.pin_display) {
@@ -199,9 +367,17 @@ function spawnTunnel(command: string, args: readonly string[]): Promise<{
     }
     let settled = false
     let buffer = ''
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined
+    const clearTimer = () => {
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle)
+        timeoutHandle = undefined
+      }
+    }
     const finish = (url?: string) => {
       if (settled) return
       settled = true
+      clearTimer()
       resolve({
         url,
         async close() {
@@ -220,17 +396,20 @@ function spawnTunnel(command: string, args: readonly string[]): Promise<{
     child.once('error', (error) => {
       if (!settled) {
         settled = true
+        clearTimer()
         reject(error)
       }
     })
     child.once('exit', (code) => {
       if (!settled) {
         settled = true
+        clearTimer()
         reject(new Error(`${command} exited ${code ?? 'early'} before publishing a URL.`))
       }
     })
-    setTimeout(() => {
+    timeoutHandle = setTimeout(() => {
       if (!settled) finish(undefined)
     }, 8_000)
+    if (typeof timeoutHandle.unref === 'function') timeoutHandle.unref()
   })
 }

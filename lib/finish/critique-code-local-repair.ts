@@ -35,7 +35,8 @@ import {
 import { createCapsuleStateRef } from './handoff.ts'
 import type { PiKernelDriver, PiProviderGeneration } from './pi-session-harness.ts'
 import type { WorkspaceProvider } from './runtime-providers.ts'
-import { createEphemeralWorktreePool } from './worktree-pool.ts'
+import { tryBuildVerifiedAutofixPackage, type VerifiedAutofixPackage } from './verified-autofix-package.ts'
+import { createLocalWorktreePool } from './worktree-pool.ts'
 
 export { defaultCritiqueCodeStoreRoot } from './critique-code-report-store.ts'
 export { selectVerifiedRepairCandidate } from './critique-code-author-apply.ts'
@@ -82,6 +83,7 @@ export type CritiqueCodeLocalRepairResult =
       outcome: CritiqueCodeReviewOutcome
       runs: RepairPortfolioRun[]
       applied?: CritiqueCodeAppliedRepair[]
+      autofix_packages?: VerifiedAutofixPackage[]
     }
 
 const NONE_PROMOTED = 'none_promoted is not a correctness proof; there is no Repair Portfolio work on this Outcome.'
@@ -317,7 +319,7 @@ export async function runLocalCritiqueCodeRepair(input: CritiqueCodeLocalRepairI
         }
       }
       if (!input.agent_root) await mkdir(agentRoot, { recursive: true })
-      const pool = workspaces ? undefined : await createEphemeralWorktreePool()
+      const pool = workspaces ? undefined : await createLocalWorktreePool({ env })
       workspaces = workspaces ?? pool
       const kernel = composeCritiqueCodeRepairKernel({
         checks: opened.controller,
@@ -357,11 +359,65 @@ export async function runLocalCritiqueCodeRepair(input: CritiqueCodeLocalRepairI
     await close?.()
   }
 
+  const autofixPackages = packageVerifiedAutofixes({
+    runs,
+    originals: selected,
+    capsule,
+    generatedAt: now().toISOString(),
+  })
+
   return {
     kind: 'portfolio',
     review_run_id: input.review_run_id,
     outcome,
     runs,
     ...(applied && applied.length > 0 ? { applied } : {}),
+    ...(autofixPackages.length > 0 ? { autofix_packages: autofixPackages } : {}),
   }
+}
+
+function packageVerifiedAutofixes(input: {
+  runs: readonly RepairPortfolioRun[]
+  originals: readonly CritiqueCodeFinding[]
+  capsule: ChangeCapsule
+  generatedAt: string
+}): VerifiedAutofixPackage[] {
+  const byFindingId = new Map(input.originals.map((item) => [`f_${item.hypothesis_id.slice(4)}`, item]))
+  const packages: VerifiedAutofixPackage[] = []
+  for (const run of input.runs) {
+    const candidate = selectVerifiedRepairCandidate(run)
+    if (!candidate) continue
+    const verification = run.verifications.find((item) => item.candidate_id === candidate.assignment.candidate_id)
+    if (!verification || verification.status !== 'verified') continue
+    const original = byFindingId.get(run.plan.finding.id) ?? input.originals[0]
+    if (!original) continue
+    const built = tryBuildVerifiedAutofixPackage({
+      finding: original,
+      candidate: {
+        candidate_id: candidate.assignment.candidate_id,
+        status: candidate.status,
+        summary: candidate.summary,
+        patch: candidate.patch,
+        patch_digest: candidate.patch_digest,
+        touched_paths: candidate.changed_paths,
+      },
+      verification: {
+        status: verification.status,
+        checks: verification.checks.map((check) => ({
+          check_id: check.check_id,
+          kind: check.kind,
+          status: check.status,
+          evidence_ids: check.evidence_ids,
+        })),
+        falsification_attempts: verification.falsification_attempts,
+        completed_at: verification.completed_at,
+      },
+      base_ref: input.capsule.base_ref,
+      base_sha: input.capsule.base_sha,
+      base_digest: input.capsule.digest,
+      generated_at: input.generatedAt,
+    })
+    if (built.ok) packages.push(built.package)
+  }
+  return packages
 }
