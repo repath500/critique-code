@@ -19,7 +19,11 @@ import { FINISH_EXIT_CODES } from './constants.js'
 import type { FinishOutcome, FinishResult, FinishResultV2 } from './schemas.js'
 
 export function exitCodeForOutcome(outcome: FinishOutcome): number {
-  return FINISH_EXIT_CODES[outcome]
+  // A newer server may send an outcome this build does not know. Returning
+  // `undefined` would exit 0 and pass CI, so treat it as an infrastructure error.
+  return Object.hasOwn(FINISH_EXIT_CODES, outcome)
+    ? FINISH_EXIT_CODES[outcome]
+    : FINISH_EXIT_CODES.infrastructure_error
 }
 
 export function exitCodeForResult(result: FinishResult | FinishResultV2): number {
